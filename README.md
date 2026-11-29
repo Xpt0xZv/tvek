@@ -5,7 +5,7 @@
 ## Features
 
 - **Zero External Dependencies**: Built exclusively with the Rust standard library (`std`)—no third-party crates.
-- **Single-Pass Streaming Byte Engine**: Validates RFC 8259 / JSONC syntax and emits formatted output in a single byte-level pass (`&[u8]`) with 8-byte SWAR string scanning and pre-allocated indentation tables, without constructing an intermediate DOM/AST (unless `--sort-keys` is explicitly requested).
+- **Single-Pass Streaming Byte Engine**: Validates RFC 8259 / JSONC syntax and emits formatted output in a single byte-level pass (`&[u8]`) with hardware AVX2/NEON + 8-byte SWAR scanning, validated byte-slice key sets, and fused `.rodata` indentation prefix tables—without constructing an intermediate DOM/AST (unless `--sort-keys` is explicitly requested).
 - **First-Class JSONC (JSON with Comments) Support**: Preserves and re-indents single-line (`// ...`) and block (`/* ... */`) comments by default—separating standalone comment blocks from preceding entries with a blank line, keeping consecutive standalone comments grouped together, moving comments with their attached keys under `--sort-keys`, and stripping them under `--minify`. Pass `--strict` (or `--no-comments`) to enforce strict comment-free RFC 8259 validation.
 - **Multi-Threaded Batch Processing**: Automatically discovers `.json` and `.jsonc` files and scales across available CPU cores via `std::thread::scope` when linting, checking, or formatting multiple files in-place, with canonical path deduplication.
 - **Strict RFC 8259 Compliance**:
@@ -93,6 +93,18 @@ error: Trailing comma is not allowed in JSON object
 14 |   "port": 8080,
    |               ^
 ```
+
+## Performance & Benchmarks
+
+`tvek` sustains hundreds of MiB/s to nearly `2 GiB/s` on a single CPU core (`~561 MiB/s` geometric mean across 17 lint, pretty-format, minify, `--sort-keys`, JSONC, and `--fix` workloads; up to `1,984 MiB/s` linting string-heavy logs and `904 MiB/s` geometric mean across strict RFC 8259 linting).
+
+Reproduce the built-in, zero-dependency benchmark suite locally:
+
+```bash
+cargo test --locked --release --test perf_bench -- --ignored --nocapture
+```
+
+See [**BENCHMARKS.md**](https://github.com/Xpt0xZv/tvek/blob/main/BENCHMARKS.md) for the full corpus manifest (`FNV-1a64` checksums), methodology, per-workload latency/throughput matrices, and the version-over-version performance ledger.
 
 ## License
 
