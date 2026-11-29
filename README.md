@@ -104,7 +104,7 @@ Reproduce the built-in, zero-dependency benchmark suite locally:
 cargo test --locked --release --test perf_bench -- --ignored --nocapture
 ```
 
-See [**BENCHMARKS.md**](https://github.com/Xpt0xZv/tvek/blob/main/BENCHMARKS.md) for the full corpus manifest (`FNV-1a64` checksums), methodology, per-workload latency/throughput matrices, and the version-over-version performance ledger.
+See [`tests/perf_bench.rs`](https://github.com/Xpt0xZv/tvek/blob/main/tests/perf_bench.rs) for the deterministic 6-workload corpus, `FNV-1a64` checksums, and per-workload latency/throughput harness.
 
 ## License
 
