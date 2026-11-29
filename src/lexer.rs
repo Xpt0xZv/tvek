@@ -6,6 +6,7 @@ use std::mem::size_of;
 use crate::error::SyntaxError;
 
 pub const MAX_DEPTH: usize = 512;
+pub const MAX_INDENT: usize = 64;
 pub const MAX_LINT_DIAGNOSTICS: usize = 50;
 pub const DEFAULT_LINE_WIDTH: usize = 80;
 pub const MAX_LINE_WIDTH: usize = 4096;
@@ -17,8 +18,58 @@ const MAX_POOLED_HASHSET_CAPACITY: usize = 64;
 const MAX_FREE_KEY_SETS: usize = 32;
 const FX_SEED_CONST: u64 = 0x517c_c1b7_2722_0a95;
 
-static STATIC_SPACES: [u8; MAX_DEPTH * 8] = [b' '; MAX_DEPTH * 8];
-static STATIC_TABS: [u8; MAX_DEPTH] = [b'\t'; MAX_DEPTH];
+const fn build_comma_nl_prefix<const N: usize>(fill: u8) -> [u8; N] {
+    let mut buf = [fill; N];
+    buf[0] = b',';
+    buf[1] = b'\n';
+    buf
+}
+
+static STATIC_COMMA_NL_SPACES: [u8; 2 + MAX_DEPTH * 8] =
+    build_comma_nl_prefix::<{ 2 + MAX_DEPTH * 8 }>(b' ');
+static STATIC_COMMA_NL_TABS: [u8; 2 + MAX_DEPTH] =
+    build_comma_nl_prefix::<{ 2 + MAX_DEPTH }>(b'\t');
+
+const WS_TABLE: [bool; 256] = {
+    let mut t = [false; 256];
+    t[b' ' as usize] = true;
+    t[b'\t' as usize] = true;
+    t[b'\n' as usize] = true;
+    t[b'\r' as usize] = true;
+    t
+};
+
+const NUM_FAST_DELIM: [bool; 256] = {
+    let mut t = [false; 256];
+    t[b' ' as usize] = true;
+    t[b'\t' as usize] = true;
+    t[b'\n' as usize] = true;
+    t[b'\r' as usize] = true;
+    t[b',' as usize] = true;
+    t[b']' as usize] = true;
+    t[b'}' as usize] = true;
+    t[b'/' as usize] = true;
+    t
+};
+
+const IDENT_CONTINUE: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        if (b >= b'0' && b <= b'9')
+            || (b >= b'a' && b <= b'z')
+            || (b >= b'A' && b <= b'Z')
+            || b == b'_'
+            || b == b'+'
+            || b == b'-'
+        {
+            t[i] = true;
+        }
+        i += 1;
+    }
+    t
+};
 
 /// Fast, zero-dependency 64-bit multiply-rotate hasher seeded with stack/code address entropy (PERF-05).
 #[derive(Clone, Copy)]
@@ -131,14 +182,17 @@ enum ContainerKind {
     Array,
 }
 
-/// Three-tier key set that uses a flat `Vec` for small objects (`<= 8` keys), upgrades to a
-/// pooled `FxHasher`-backed `HashSet` for medium objects (`9..=64` keys), and upgrades to a
-/// `RandomState` (SipHash-1-3) `HashSet` for large objects (`> 64` keys) to prevent HashDoS
-/// while tracking heap memory and shrinking oversized tables (IMP-05 / TVEK-08 / PERF-05 / TVEK-20).
+/// Five-tier validated byte-slice key set (`OPT-1` / IMP-05 / TVEK-08 / PERF-05 / TVEK-20):
+/// - `SmallBorrowed`: flat `Vec<&[u8]>` for small unescaped objects (`<= 8` keys, 16B `Copy` slices).
+/// - `MediumBorrowed`: pooled `FxHasher` `HashSet<&[u8]>` for medium unescaped objects (`9..=64` keys, zero-Drop `clear()`).
+/// - `SmallCow` / `MediumCow`: promoted `Cow<[u8]>` tiers when an object contains `\uXXXX` / `\"` escaped keys.
+/// - `Large`: `RandomState` (SipHash-1-3) `HashSet<Cow<[u8]>>` above `64` keys for HashDoS resistance.
 enum KeySetStorage<'a> {
-    Small(Vec<Cow<'a, str>>),
-    Medium(HashSet<Cow<'a, str>, FxBuildHasher>),
-    Large(HashSet<Cow<'a, str>>),
+    SmallBorrowed(Vec<&'a [u8]>),
+    MediumBorrowed(HashSet<&'a [u8], FxBuildHasher>),
+    SmallCow(Vec<Cow<'a, [u8]>>),
+    MediumCow(HashSet<Cow<'a, [u8]>, FxBuildHasher>),
+    Large(HashSet<Cow<'a, [u8]>>),
 }
 
 struct KeySet<'a> {
@@ -150,28 +204,37 @@ impl<'a> KeySet<'a> {
     #[inline]
     fn new() -> Self {
         Self {
-            storage: KeySetStorage::Small(Vec::with_capacity(SMALL_KEY_SET_LIMIT)),
+            storage: KeySetStorage::SmallBorrowed(Vec::with_capacity(SMALL_KEY_SET_LIMIT)),
             allocated_bytes: 0,
         }
     }
 
-    #[inline]
-    fn insert(&mut self, key: Cow<'a, str>) -> (bool, usize) {
-        let key_cost = size_of::<Cow<'a, str>>().saturating_add(match &key {
-            Cow::Borrowed(_) => 0,
-            Cow::Owned(s) => s.len(),
-        });
+    #[inline(always)]
+    fn insert_token(&mut self, key: KeyToken<'a>) -> (bool, usize) {
+        let inner = &key.slice[1..key.slice.len() - 1];
+        if !key.has_escapes {
+            self.insert_borrowed(inner)
+        } else {
+            self.insert_escaped_inner(inner)
+        }
+    }
 
-        let inserted = match &mut self.storage {
-            KeySetStorage::Small(vec) => {
-                for existing in vec.iter() {
-                    if existing == &key {
+    #[cold]
+    fn insert_escaped_inner(&mut self, inner: &'a [u8]) -> (bool, usize) {
+        self.insert_cow(Cow::Owned(decode_escaped_json_key_bytes(inner)))
+    }
+
+    #[inline(always)]
+    fn insert_borrowed(&mut self, raw: &'a [u8]) -> (bool, usize) {
+        match &mut self.storage {
+            KeySetStorage::SmallBorrowed(vec) => {
+                for &existing in vec.iter() {
+                    if existing == raw {
                         return (false, 0);
                     }
                 }
                 if vec.len() < SMALL_KEY_SET_LIMIT {
-                    vec.push(key);
-                    true
+                    vec.push(raw);
                 } else {
                     let mut set = HashSet::with_capacity_and_hasher(
                         SMALL_KEY_SET_LIMIT * 2,
@@ -180,49 +243,187 @@ impl<'a> KeySet<'a> {
                     for item in vec.drain(..) {
                         set.insert(item);
                     }
-                    let ok = set.insert(key);
-                    self.storage = KeySetStorage::Medium(set);
-                    ok
+                    set.insert(raw);
+                    self.storage = KeySetStorage::MediumBorrowed(set);
+                }
+                let cost = size_of::<&'a [u8]>();
+                self.allocated_bytes = self.allocated_bytes.saturating_add(cost);
+                (true, cost)
+            }
+            KeySetStorage::MediumBorrowed(set) => {
+                if set.len() < MAX_POOLED_HASHSET_CAPACITY {
+                    if !set.insert(raw) {
+                        return (false, 0);
+                    }
+                    let cost = size_of::<&'a [u8]>();
+                    self.allocated_bytes = self.allocated_bytes.saturating_add(cost);
+                    (true, cost)
+                } else {
+                    self.upgrade_medium_borrowed_to_large(raw)
                 }
             }
-            KeySetStorage::Medium(set) => {
+            KeySetStorage::SmallCow(_) | KeySetStorage::MediumCow(_) | KeySetStorage::Large(_) => {
+                self.insert_cow(Cow::Borrowed(raw))
+            }
+        }
+    }
+
+    #[cold]
+    fn upgrade_medium_borrowed_to_large(&mut self, raw: &'a [u8]) -> (bool, usize) {
+        if let KeySetStorage::MediumBorrowed(set) = &mut self.storage {
+            if set.contains(raw) {
+                return (false, 0);
+            }
+            let prev_count = set.len();
+            let mut large = HashSet::with_capacity(MAX_POOLED_HASHSET_CAPACITY * 2);
+            for item in set.drain() {
+                large.insert(Cow::Borrowed(item));
+            }
+            large.insert(Cow::Borrowed(raw));
+            self.storage = KeySetStorage::Large(large);
+            let upgrade_diff =
+                prev_count.saturating_mul(size_of::<Cow<'a, [u8]>>() - size_of::<&'a [u8]>());
+            let cost = upgrade_diff.saturating_add(size_of::<Cow<'a, [u8]>>());
+            self.allocated_bytes = self.allocated_bytes.saturating_add(cost);
+            (true, cost)
+        } else {
+            unreachable!()
+        }
+    }
+
+    #[cold]
+    fn insert_cow(&mut self, key: Cow<'a, [u8]>) -> (bool, usize) {
+        let owned_len = match &key {
+            Cow::Borrowed(_) => 0,
+            Cow::Owned(v) => v.len(),
+        };
+        let base_cow_cost = size_of::<Cow<'a, [u8]>>().saturating_add(owned_len);
+
+        match &mut self.storage {
+            KeySetStorage::SmallBorrowed(vec) => {
+                for &existing in vec.iter() {
+                    if existing == key.as_ref() {
+                        return (false, 0);
+                    }
+                }
+                let prev_count = vec.len();
+                let upgrade_diff =
+                    prev_count.saturating_mul(size_of::<Cow<'a, [u8]>>() - size_of::<&'a [u8]>());
+                if prev_count < SMALL_KEY_SET_LIMIT {
+                    let mut cow_vec = Vec::with_capacity(SMALL_KEY_SET_LIMIT);
+                    for item in vec.drain(..) {
+                        cow_vec.push(Cow::Borrowed(item));
+                    }
+                    cow_vec.push(key);
+                    self.storage = KeySetStorage::SmallCow(cow_vec);
+                } else {
+                    let mut set = HashSet::with_capacity_and_hasher(
+                        SMALL_KEY_SET_LIMIT * 2,
+                        FxBuildHasher::new(),
+                    );
+                    for item in vec.drain(..) {
+                        set.insert(Cow::Borrowed(item));
+                    }
+                    set.insert(key);
+                    self.storage = KeySetStorage::MediumCow(set);
+                }
+                let cost = upgrade_diff.saturating_add(base_cow_cost);
+                self.allocated_bytes = self.allocated_bytes.saturating_add(cost);
+                (true, cost)
+            }
+            KeySetStorage::MediumBorrowed(set) => {
+                if set.contains(key.as_ref()) {
+                    return (false, 0);
+                }
+                let prev_count = set.len();
+                let upgrade_diff =
+                    prev_count.saturating_mul(size_of::<Cow<'a, [u8]>>() - size_of::<&'a [u8]>());
+                if prev_count < MAX_POOLED_HASHSET_CAPACITY {
+                    let mut cow_set = HashSet::with_capacity_and_hasher(
+                        (prev_count + 1).max(SMALL_KEY_SET_LIMIT * 2),
+                        FxBuildHasher::new(),
+                    );
+                    for item in set.drain() {
+                        cow_set.insert(Cow::Borrowed(item));
+                    }
+                    cow_set.insert(key);
+                    self.storage = KeySetStorage::MediumCow(cow_set);
+                } else {
+                    let mut large = HashSet::with_capacity(MAX_POOLED_HASHSET_CAPACITY * 2);
+                    for item in set.drain() {
+                        large.insert(Cow::Borrowed(item));
+                    }
+                    large.insert(key);
+                    self.storage = KeySetStorage::Large(large);
+                }
+                let cost = upgrade_diff.saturating_add(base_cow_cost);
+                self.allocated_bytes = self.allocated_bytes.saturating_add(cost);
+                (true, cost)
+            }
+            KeySetStorage::SmallCow(vec) => {
+                for existing in vec.iter() {
+                    if existing.as_ref() == key.as_ref() {
+                        return (false, 0);
+                    }
+                }
+                if vec.len() < SMALL_KEY_SET_LIMIT {
+                    vec.push(key);
+                } else {
+                    let mut set = HashSet::with_capacity_and_hasher(
+                        SMALL_KEY_SET_LIMIT * 2,
+                        FxBuildHasher::new(),
+                    );
+                    for item in vec.drain(..) {
+                        set.insert(item);
+                    }
+                    set.insert(key);
+                    self.storage = KeySetStorage::MediumCow(set);
+                }
+                self.allocated_bytes = self.allocated_bytes.saturating_add(base_cow_cost);
+                (true, base_cow_cost)
+            }
+            KeySetStorage::MediumCow(set) => {
                 if set.len() < MAX_POOLED_HASHSET_CAPACITY {
-                    set.insert(key)
-                } else if set.contains(&key) {
+                    if !set.insert(key) {
+                        return (false, 0);
+                    }
+                } else if set.contains(key.as_ref()) {
                     return (false, 0);
                 } else {
                     let mut large = HashSet::with_capacity(MAX_POOLED_HASHSET_CAPACITY * 2);
                     for item in set.drain() {
                         large.insert(item);
                     }
-                    let ok = large.insert(key);
+                    large.insert(key);
                     self.storage = KeySetStorage::Large(large);
-                    ok
                 }
+                self.allocated_bytes = self.allocated_bytes.saturating_add(base_cow_cost);
+                (true, base_cow_cost)
             }
-            KeySetStorage::Large(set) => set.insert(key),
-        };
-
-        if inserted {
-            self.allocated_bytes = self.allocated_bytes.saturating_add(key_cost);
-            (true, key_cost)
-        } else {
-            (false, 0)
+            KeySetStorage::Large(set) => {
+                if !set.insert(key) {
+                    return (false, 0);
+                }
+                self.allocated_bytes = self.allocated_bytes.saturating_add(base_cow_cost);
+                (true, base_cow_cost)
+            }
         }
     }
 
-    /// Clears the key set and returns the freed byte count. If the underlying `HashSet` grew
-    /// into `Large` (`> MAX_POOLED_HASHSET_CAPACITY` keys), downgrades back to `Small` so
-    /// multi-megabyte tables are deallocated immediately on `}` (TVEK-08 / TVEK-20).
+    /// Clears the key set and returns the freed byte count. Resets `SmallCow`/`MediumCow`
+    /// (preventing one escaped object from leaving pooled sets in `Cow` mode) and downgrades
+    /// `Large` (`> MAX_POOLED_HASHSET_CAPACITY` keys) back to `SmallBorrowed` so oversized
+    /// tables are deallocated immediately on `}` (`OPT-1` / TVEK-08 / TVEK-20).
     #[inline]
     fn clear(&mut self) -> usize {
         let freed = self.allocated_bytes;
         self.allocated_bytes = 0;
         match &mut self.storage {
-            KeySetStorage::Small(vec) => vec.clear(),
-            KeySetStorage::Medium(set) => set.clear(),
-            KeySetStorage::Large(_) => {
-                self.storage = KeySetStorage::Small(Vec::with_capacity(SMALL_KEY_SET_LIMIT));
+            KeySetStorage::SmallBorrowed(vec) => vec.clear(),
+            KeySetStorage::MediumBorrowed(set) => set.clear(),
+            KeySetStorage::SmallCow(_) | KeySetStorage::MediumCow(_) | KeySetStorage::Large(_) => {
+                self.storage =
+                    KeySetStorage::SmallBorrowed(Vec::with_capacity(SMALL_KEY_SET_LIMIT));
             }
         }
         freed
@@ -234,11 +435,13 @@ enum IndentBacking {
     Owned(Vec<u8>),
 }
 
-/// Pre-allocated single-slice indentation table for O(1) slice emission up to `MAX_DEPTH`,
-/// backed by static `.rodata` slices for standard indentations (`<= 8` spaces and tabs) (IMP-05 / PERF-08).
+/// Pre-allocated fused prefix & indentation table (`[',', '\n', indent...]`) for O(1) slice
+/// emission of `slice_for_depth`, `newline_indent`, and `comma_newline_indent` up to `MAX_DEPTH`,
+/// backed by static `.rodata` slices for standard indentations (`<= 8` spaces and tabs) (`OPT-4`).
 struct IndentTable {
     backing: IndentBacking,
     unit_len: usize,
+    minify: bool,
 }
 
 impl IndentTable {
@@ -246,30 +449,39 @@ impl IndentTable {
     fn new(indent: usize, minify: bool) -> Self {
         if minify {
             return Self {
-                backing: IndentBacking::Static(&[]),
+                backing: IndentBacking::Static(&STATIC_COMMA_NL_SPACES[..2]),
                 unit_len: 0,
+                minify: true,
             };
         }
+        let indent = indent.min(MAX_INDENT);
         if indent == 0 {
             Self {
-                backing: IndentBacking::Static(&STATIC_TABS),
+                backing: IndentBacking::Static(&STATIC_COMMA_NL_TABS),
                 unit_len: 1,
+                minify: false,
             }
         } else if indent <= 8 {
             Self {
-                backing: IndentBacking::Static(&STATIC_SPACES[..indent * MAX_DEPTH]),
+                backing: IndentBacking::Static(&STATIC_COMMA_NL_SPACES[..2 + indent * MAX_DEPTH]),
                 unit_len: indent,
+                minify: false,
             }
         } else {
+            let total = 2usize.saturating_add(indent.saturating_mul(MAX_DEPTH));
+            let mut owned = vec![b' '; total];
+            owned[0] = b',';
+            owned[1] = b'\n';
             Self {
-                backing: IndentBacking::Owned(vec![b' '; indent.saturating_mul(MAX_DEPTH)]),
+                backing: IndentBacking::Owned(owned),
                 unit_len: indent,
+                minify: false,
             }
         }
     }
 
     #[inline(always)]
-    fn as_slice(&self) -> &[u8] {
+    fn prefix_buf(&self) -> &[u8] {
         match &self.backing {
             IndentBacking::Static(s) => s,
             IndentBacking::Owned(v) => v.as_slice(),
@@ -277,10 +489,37 @@ impl IndentTable {
     }
 
     #[inline(always)]
+    #[allow(dead_code)]
     fn slice_for_depth(&self, depth: usize) -> &[u8] {
-        let slice = self.as_slice();
-        let len = self.unit_len.saturating_mul(depth).min(slice.len());
-        &slice[..len]
+        if self.minify {
+            return &[];
+        }
+        let buf = self.prefix_buf();
+        let indent_cap = buf.len().saturating_sub(2);
+        let len = self.unit_len.saturating_mul(depth).min(indent_cap);
+        &buf[2..2 + len]
+    }
+
+    #[inline(always)]
+    fn newline_indent(&self, depth: usize) -> &[u8] {
+        if self.minify {
+            return &[];
+        }
+        let buf = self.prefix_buf();
+        let indent_cap = buf.len().saturating_sub(2);
+        let len = self.unit_len.saturating_mul(depth).min(indent_cap);
+        &buf[1..2 + len]
+    }
+
+    #[inline(always)]
+    fn comma_newline_indent(&self, depth: usize) -> &[u8] {
+        if self.minify {
+            return b",";
+        }
+        let buf = self.prefix_buf();
+        let indent_cap = buf.len().saturating_sub(2);
+        let len = self.unit_len.saturating_mul(depth).min(indent_cap);
+        &buf[..2 + len]
     }
 }
 
@@ -403,17 +642,18 @@ pub fn format_json_into_buf(
         let root = builder
             .current_val
             .ok_or_else(|| SyntaxError::new("Unexpected end of JSON input", input.len(), input))?;
+        let arena = builder.comments_arena.as_slice();
         emit_root_leading_comments(
             &mut sink,
-            &builder.root_leading_comments,
+            span_slice(arena, builder.root_leading_comments),
             options.minify,
             input,
         )?;
-        emit_sorted_value_iterative(&root, &mut sink, options, &indent_table)
+        emit_sorted_value_iterative(&root, arena, &mut sink, options, &indent_table)
             .map_err(|msg| SyntaxError::new(msg, input.len(), input))?;
         emit_root_trailing_comments(
             &mut sink,
-            &builder.root_trailing_comments,
+            span_slice(arena, builder.root_trailing_comments),
             options.minify,
             input,
         )?;
@@ -427,10 +667,24 @@ pub fn format_json_into_buf(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct InlineScalarStep<'a> {
+    slice: &'a [u8],
+    item_pos: usize,
+    prev_comma_pos: usize,
+}
+
 trait OutputSink {
     fn push_byte(&mut self, b: u8) -> Result<(), &'static str>;
     fn extend_slice(&mut self, slice: &[u8]) -> Result<(), &'static str>;
-    fn push_indent(&mut self, table: &IndentTable, depth: usize) -> Result<(), &'static str>;
+    fn extend_2(&mut self, a: &[u8], b: &[u8]) -> Result<(), &'static str>;
+    fn extend_3(&mut self, a: &[u8], b: &[u8], c: &[u8]) -> Result<(), &'static str>;
+    fn emit_inline_array(&mut self, items: &[InlineScalarStep<'_>]) -> Result<(), &'static str>;
+    fn emit_sorted_inline_array(
+        &mut self,
+        items: &[SortedArrayItem<'_>],
+        total: usize,
+    ) -> Result<(), &'static str>;
 }
 
 struct NullSink;
@@ -445,7 +699,23 @@ impl OutputSink for NullSink {
         Ok(())
     }
     #[inline(always)]
-    fn push_indent(&mut self, _table: &IndentTable, _depth: usize) -> Result<(), &'static str> {
+    fn extend_2(&mut self, _a: &[u8], _b: &[u8]) -> Result<(), &'static str> {
+        Ok(())
+    }
+    #[inline(always)]
+    fn extend_3(&mut self, _a: &[u8], _b: &[u8], _c: &[u8]) -> Result<(), &'static str> {
+        Ok(())
+    }
+    #[inline(always)]
+    fn emit_inline_array(&mut self, _items: &[InlineScalarStep<'_>]) -> Result<(), &'static str> {
+        Ok(())
+    }
+    #[inline(always)]
+    fn emit_sorted_inline_array(
+        &mut self,
+        _items: &[SortedArrayItem<'_>],
+        _total: usize,
+    ) -> Result<(), &'static str> {
         Ok(())
     }
 }
@@ -487,9 +757,67 @@ impl<'b> OutputSink for BoundedVecRefSink<'b> {
     }
 
     #[inline(always)]
-    fn push_indent(&mut self, table: &IndentTable, depth: usize) -> Result<(), &'static str> {
-        let indent_slice = table.slice_for_depth(depth);
-        self.extend_slice(indent_slice)
+    fn extend_2(&mut self, a: &[u8], b: &[u8]) -> Result<(), &'static str> {
+        let total = a.len().saturating_add(b.len());
+        self.check_additional(total)?;
+        self.buf.reserve(total);
+        self.buf.extend_from_slice(a);
+        self.buf.extend_from_slice(b);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn extend_3(&mut self, a: &[u8], b: &[u8], c: &[u8]) -> Result<(), &'static str> {
+        let total = a.len().saturating_add(b.len()).saturating_add(c.len());
+        self.check_additional(total)?;
+        self.buf.reserve(total);
+        self.buf.extend_from_slice(a);
+        self.buf.extend_from_slice(b);
+        self.buf.extend_from_slice(c);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn emit_inline_array(&mut self, items: &[InlineScalarStep<'_>]) -> Result<(), &'static str> {
+        let mut total = 2usize; // '[' and ']'
+        for (idx, step) in items.iter().enumerate() {
+            if idx > 0 {
+                total = total.saturating_add(2);
+            }
+            total = total.saturating_add(step.slice.len());
+        }
+        self.check_additional(total)?;
+        self.buf.reserve(total);
+        self.buf.push(b'[');
+        for (idx, step) in items.iter().enumerate() {
+            if idx > 0 {
+                self.buf.extend_from_slice(b", ");
+            }
+            self.buf.extend_from_slice(step.slice);
+        }
+        self.buf.push(b']');
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn emit_sorted_inline_array(
+        &mut self,
+        items: &[SortedArrayItem<'_>],
+        total: usize,
+    ) -> Result<(), &'static str> {
+        self.check_additional(total)?;
+        self.buf.reserve(total);
+        self.buf.push(b'[');
+        for (idx, item) in items.iter().enumerate() {
+            if let SortedValue::Raw(slice) = item.value {
+                if idx > 0 {
+                    self.buf.extend_from_slice(b", ");
+                }
+                self.buf.extend_from_slice(slice);
+            }
+        }
+        self.buf.push(b']');
+        Ok(())
     }
 }
 
@@ -497,7 +825,6 @@ impl<'b> OutputSink for BoundedVecRefSink<'b> {
 struct KeyToken<'a> {
     slice: &'a [u8],
     key_pos: usize,
-    colon_pos: usize,
     has_escapes: bool,
 }
 
@@ -663,7 +990,7 @@ trait ParseEvents<'a> {
     fn on_inline_scalar_array(
         &mut self,
         _open_pos: usize,
-        _items: &[&'a [u8]],
+        _items: &[InlineScalarStep<'a>],
         _close_pos: usize,
         _input: &'a [u8],
     ) -> Result<(), SyntaxError> {
@@ -693,6 +1020,7 @@ enum StreamFrame<'a> {
 struct StreamEmitter<'a, 'b, S: OutputSink> {
     out: &'b mut S,
     minify: bool,
+    colon_sep: &'static [u8],
     line_width: usize,
     last_key_len: usize,
     indent_table: &'b IndentTable,
@@ -712,11 +1040,12 @@ impl<'a, 'b, S: OutputSink> StreamEmitter<'a, 'b, S> {
         Self {
             out,
             minify: options.minify,
+            colon_sep: if options.minify { b":" } else { b": " },
             line_width: options.line_width.min(MAX_LINE_WIDTH),
             last_key_len: 0,
             indent_table,
-            stack: Vec::with_capacity(32),
-            free_sets: Vec::with_capacity(MAX_FREE_KEY_SETS),
+            stack: Vec::with_capacity(16),
+            free_sets: Vec::new(),
             allocated_key_bytes: 0,
             max_key_bytes,
         }
@@ -744,16 +1073,8 @@ impl<'a, 'b, S: OutputSink> StreamEmitter<'a, 'b, S> {
     #[inline(always)]
     fn emit_key(&mut self, key: KeyToken<'a>, input: &'a [u8]) -> Result<(), SyntaxError> {
         self.out
-            .extend_slice(key.slice)
+            .extend_2(key.slice, self.colon_sep)
             .map_err(|msg| SyntaxError::new(msg, key.key_pos, input))?;
-        self.out
-            .push_byte(b':')
-            .map_err(|msg| SyntaxError::new(msg, key.colon_pos, input))?;
-        if !self.minify {
-            self.out
-                .push_byte(b' ')
-                .map_err(|msg| SyntaxError::new(msg, key.colon_pos, input))?;
-        }
         self.last_key_len = key.slice.len().saturating_add(2);
         Ok(())
     }
@@ -790,12 +1111,10 @@ impl<'a, 'b, S: OutputSink> StreamEmitter<'a, 'b, S> {
                     .push_byte(b'\n')
                     .map_err(|msg| SyntaxError::new(msg, comments[0].pos, input))?;
             }
+            let nl_indent = self.indent_table.newline_indent(depth);
             for c in comments {
                 self.out
-                    .push_byte(b'\n')
-                    .map_err(|msg| SyntaxError::new(msg, c.pos, input))?;
-                self.out
-                    .push_indent(self.indent_table, depth)
+                    .extend_slice(nl_indent)
                     .map_err(|msg| SyntaxError::new(msg, c.pos, input))?;
                 emit_comment_raw(self.out, c.raw)
                     .map_err(|msg| SyntaxError::new(msg, c.pos, input))?;
@@ -838,21 +1157,19 @@ impl<'a, 'b, S: OutputSink> ParseEvents<'a> for StreamEmitter<'a, 'b, S> {
         input: &'a [u8],
     ) -> Result<(), SyntaxError> {
         self.last_key_len = 0;
+        if self.minify || comments.is_empty() {
+            return self
+                .out
+                .extend_slice(b"{}")
+                .map_err(|msg| SyntaxError::new(msg, open_pos, input));
+        }
         let depth = self.stack.len();
         self.out
             .push_byte(b'{')
             .map_err(|msg| SyntaxError::new(msg, open_pos, input))?;
-        if !self.minify && !comments.is_empty() {
-            self.emit_standalone_comments(comments, depth + 1, false, input)?;
-            self.out
-                .push_byte(b'\n')
-                .map_err(|msg| SyntaxError::new(msg, close_pos, input))?;
-            self.out
-                .push_indent(self.indent_table, depth)
-                .map_err(|msg| SyntaxError::new(msg, close_pos, input))?;
-        }
+        self.emit_standalone_comments(comments, depth + 1, false, input)?;
         self.out
-            .push_byte(b'}')
+            .extend_2(self.indent_table.newline_indent(depth), b"}")
             .map_err(|msg| SyntaxError::new(msg, close_pos, input))
     }
 
@@ -866,6 +1183,26 @@ impl<'a, 'b, S: OutputSink> ParseEvents<'a> for StreamEmitter<'a, 'b, S> {
         input: &'a [u8],
     ) -> Result<(), SyntaxError> {
         let new_depth = self.stack.len() + 1;
+        let mut key_set = self.free_sets.pop().unwrap_or_else(KeySet::new);
+        let (_, added) = key_set.insert_token(first_key);
+        self.charge_key_bytes(added, first_key.key_pos, input)?;
+
+        if open_comments.is_empty() && first_leading.is_empty() {
+            self.out
+                .push_byte(b'{')
+                .map_err(|msg| SyntaxError::new(msg, open_pos, input))?;
+            self.out
+                .extend_3(
+                    self.indent_table.newline_indent(new_depth),
+                    first_key.slice,
+                    self.colon_sep,
+                )
+                .map_err(|msg| SyntaxError::new(msg, first_key.key_pos, input))?;
+            self.last_key_len = first_key.slice.len().saturating_add(2);
+            self.stack.push(StreamFrame::Object(key_set));
+            return Ok(());
+        }
+
         self.out
             .push_byte(b'{')
             .map_err(|msg| SyntaxError::new(msg, open_pos, input))?;
@@ -873,16 +1210,9 @@ impl<'a, 'b, S: OutputSink> ParseEvents<'a> for StreamEmitter<'a, 'b, S> {
         self.emit_standalone_comments(first_leading, new_depth, false, input)?;
         if !self.minify {
             self.out
-                .push_byte(b'\n')
-                .map_err(|msg| SyntaxError::new(msg, first_key.key_pos, input))?;
-            self.out
-                .push_indent(self.indent_table, new_depth)
+                .extend_slice(self.indent_table.newline_indent(new_depth))
                 .map_err(|msg| SyntaxError::new(msg, first_key.key_pos, input))?;
         }
-
-        let mut key_set = self.free_sets.pop().unwrap_or_else(KeySet::new);
-        let (_, added) = key_set.insert(decode_json_key_token(first_key));
-        self.charge_key_bytes(added, first_key.key_pos, input)?;
         self.emit_key(first_key, input)?;
         self.stack.push(StreamFrame::Object(key_set));
         Ok(())
@@ -900,8 +1230,7 @@ impl<'a, 'b, S: OutputSink> ParseEvents<'a> for StreamEmitter<'a, 'b, S> {
         let depth = self.stack.len();
         let mut added_bytes = 0usize;
         if let Some(StreamFrame::Object(key_set)) = self.stack.last_mut() {
-            let decoded = decode_json_key_token(next_key);
-            let (inserted, added) = key_set.insert(decoded);
+            let (inserted, added) = key_set.insert_token(next_key);
             if !inserted {
                 return Err(SyntaxError::new(
                     "Duplicate object key is not allowed in JSON object",
@@ -912,6 +1241,19 @@ impl<'a, 'b, S: OutputSink> ParseEvents<'a> for StreamEmitter<'a, 'b, S> {
             added_bytes = added;
         }
         self.charge_key_bytes(added_bytes, next_key.key_pos, input)?;
+
+        if prev_trailing.is_empty() && next_leading.is_empty() {
+            self.out
+                .extend_3(
+                    self.indent_table.comma_newline_indent(depth),
+                    next_key.slice,
+                    self.colon_sep,
+                )
+                .map_err(|msg| SyntaxError::new(msg, next_key.key_pos, input))?;
+            self.last_key_len = next_key.slice.len().saturating_add(2);
+            return Ok(());
+        }
+
         self.out
             .push_byte(b',')
             .map_err(|msg| SyntaxError::new(msg, comma_pos, input))?;
@@ -919,10 +1261,7 @@ impl<'a, 'b, S: OutputSink> ParseEvents<'a> for StreamEmitter<'a, 'b, S> {
         self.emit_standalone_comments(next_leading, depth, true, input)?;
         if !self.minify {
             self.out
-                .push_byte(b'\n')
-                .map_err(|msg| SyntaxError::new(msg, next_key.key_pos, input))?;
-            self.out
-                .push_indent(self.indent_table, depth)
+                .extend_slice(self.indent_table.newline_indent(depth))
                 .map_err(|msg| SyntaxError::new(msg, next_key.key_pos, input))?;
         }
         self.emit_key(next_key, input)
@@ -938,8 +1277,10 @@ impl<'a, 'b, S: OutputSink> ParseEvents<'a> for StreamEmitter<'a, 'b, S> {
     ) -> Result<(), SyntaxError> {
         self.last_key_len = 0;
         let inner_depth = self.stack.len();
-        self.emit_inline_comments(last_trailing, input)?;
-        self.emit_standalone_comments(inner_trailing, inner_depth, true, input)?;
+        if !last_trailing.is_empty() || !inner_trailing.is_empty() {
+            self.emit_inline_comments(last_trailing, input)?;
+            self.emit_standalone_comments(inner_trailing, inner_depth, true, input)?;
+        }
         if let Some(StreamFrame::Object(mut key_set)) = self.stack.pop() {
             let freed = key_set.clear();
             self.allocated_key_bytes = self.allocated_key_bytes.saturating_sub(freed);
@@ -947,16 +1288,8 @@ impl<'a, 'b, S: OutputSink> ParseEvents<'a> for StreamEmitter<'a, 'b, S> {
                 self.free_sets.push(key_set);
             }
         }
-        if !self.minify {
-            self.out
-                .push_byte(b'\n')
-                .map_err(|msg| SyntaxError::new(msg, close_pos, input))?;
-            self.out
-                .push_indent(self.indent_table, self.stack.len())
-                .map_err(|msg| SyntaxError::new(msg, close_pos, input))?;
-        }
         self.out
-            .push_byte(b'}')
+            .extend_2(self.indent_table.newline_indent(self.stack.len()), b"}")
             .map_err(|msg| SyntaxError::new(msg, close_pos, input))
     }
 
@@ -969,21 +1302,19 @@ impl<'a, 'b, S: OutputSink> ParseEvents<'a> for StreamEmitter<'a, 'b, S> {
         input: &'a [u8],
     ) -> Result<(), SyntaxError> {
         self.last_key_len = 0;
+        if self.minify || comments.is_empty() {
+            return self
+                .out
+                .extend_slice(b"[]")
+                .map_err(|msg| SyntaxError::new(msg, open_pos, input));
+        }
         let depth = self.stack.len();
         self.out
             .push_byte(b'[')
             .map_err(|msg| SyntaxError::new(msg, open_pos, input))?;
-        if !self.minify && !comments.is_empty() {
-            self.emit_standalone_comments(comments, depth + 1, false, input)?;
-            self.out
-                .push_byte(b'\n')
-                .map_err(|msg| SyntaxError::new(msg, close_pos, input))?;
-            self.out
-                .push_indent(self.indent_table, depth)
-                .map_err(|msg| SyntaxError::new(msg, close_pos, input))?;
-        }
+        self.emit_standalone_comments(comments, depth + 1, false, input)?;
         self.out
-            .push_byte(b']')
+            .extend_2(self.indent_table.newline_indent(depth), b"]")
             .map_err(|msg| SyntaxError::new(msg, close_pos, input))
     }
 
@@ -997,6 +1328,13 @@ impl<'a, 'b, S: OutputSink> ParseEvents<'a> for StreamEmitter<'a, 'b, S> {
     ) -> Result<(), SyntaxError> {
         self.last_key_len = 0;
         let new_depth = self.stack.len() + 1;
+        if open_comments.is_empty() && first_leading.is_empty() {
+            self.out
+                .extend_2(b"[", self.indent_table.newline_indent(new_depth))
+                .map_err(|msg| SyntaxError::new(msg, open_pos, input))?;
+            self.stack.push(StreamFrame::Array);
+            return Ok(());
+        }
         self.out
             .push_byte(b'[')
             .map_err(|msg| SyntaxError::new(msg, open_pos, input))?;
@@ -1004,10 +1342,7 @@ impl<'a, 'b, S: OutputSink> ParseEvents<'a> for StreamEmitter<'a, 'b, S> {
         self.emit_standalone_comments(first_leading, new_depth, false, input)?;
         if !self.minify {
             self.out
-                .push_byte(b'\n')
-                .map_err(|msg| SyntaxError::new(msg, open_pos, input))?;
-            self.out
-                .push_indent(self.indent_table, new_depth)
+                .extend_slice(self.indent_table.newline_indent(new_depth))
                 .map_err(|msg| SyntaxError::new(msg, open_pos, input))?;
         }
         self.stack.push(StreamFrame::Array);
@@ -1025,6 +1360,12 @@ impl<'a, 'b, S: OutputSink> ParseEvents<'a> for StreamEmitter<'a, 'b, S> {
     ) -> Result<(), SyntaxError> {
         self.last_key_len = 0;
         let depth = self.stack.len();
+        if prev_trailing.is_empty() && next_leading.is_empty() {
+            return self
+                .out
+                .extend_slice(self.indent_table.comma_newline_indent(depth))
+                .map_err(|msg| SyntaxError::new(msg, comma_pos, input));
+        }
         self.out
             .push_byte(b',')
             .map_err(|msg| SyntaxError::new(msg, comma_pos, input))?;
@@ -1032,10 +1373,7 @@ impl<'a, 'b, S: OutputSink> ParseEvents<'a> for StreamEmitter<'a, 'b, S> {
         self.emit_standalone_comments(next_leading, depth, true, input)?;
         if !self.minify {
             self.out
-                .push_byte(b'\n')
-                .map_err(|msg| SyntaxError::new(msg, next_pos, input))?;
-            self.out
-                .push_indent(self.indent_table, depth)
+                .extend_slice(self.indent_table.newline_indent(depth))
                 .map_err(|msg| SyntaxError::new(msg, next_pos, input))?;
         }
         Ok(())
@@ -1051,19 +1389,13 @@ impl<'a, 'b, S: OutputSink> ParseEvents<'a> for StreamEmitter<'a, 'b, S> {
     ) -> Result<(), SyntaxError> {
         self.last_key_len = 0;
         let inner_depth = self.stack.len();
-        self.emit_inline_comments(last_trailing, input)?;
-        self.emit_standalone_comments(inner_trailing, inner_depth, true, input)?;
-        self.stack.pop();
-        if !self.minify {
-            self.out
-                .push_byte(b'\n')
-                .map_err(|msg| SyntaxError::new(msg, close_pos, input))?;
-            self.out
-                .push_indent(self.indent_table, self.stack.len())
-                .map_err(|msg| SyntaxError::new(msg, close_pos, input))?;
+        if !last_trailing.is_empty() || !inner_trailing.is_empty() {
+            self.emit_inline_comments(last_trailing, input)?;
+            self.emit_standalone_comments(inner_trailing, inner_depth, true, input)?;
         }
+        self.stack.pop();
         self.out
-            .push_byte(b']')
+            .extend_2(self.indent_table.newline_indent(self.stack.len()), b"]")
             .map_err(|msg| SyntaxError::new(msg, close_pos, input))
     }
 
@@ -1091,27 +1423,14 @@ impl<'a, 'b, S: OutputSink> ParseEvents<'a> for StreamEmitter<'a, 'b, S> {
     fn on_inline_scalar_array(
         &mut self,
         open_pos: usize,
-        items: &[&'a [u8]],
-        close_pos: usize,
+        items: &[InlineScalarStep<'a>],
+        _close_pos: usize,
         input: &'a [u8],
     ) -> Result<(), SyntaxError> {
         self.last_key_len = 0;
         self.out
-            .push_byte(b'[')
-            .map_err(|msg| SyntaxError::new(msg, open_pos, input))?;
-        for (idx, item) in items.iter().enumerate() {
-            if idx > 0 {
-                self.out
-                    .extend_slice(b", ")
-                    .map_err(|msg| SyntaxError::new(msg, open_pos, input))?;
-            }
-            self.out
-                .extend_slice(item)
-                .map_err(|msg| SyntaxError::new(msg, open_pos, input))?;
-        }
-        self.out
-            .push_byte(b']')
-            .map_err(|msg| SyntaxError::new(msg, close_pos, input))
+            .emit_inline_array(items)
+            .map_err(|msg| SyntaxError::new(msg, open_pos, input))
     }
 
     #[inline(always)]
@@ -1141,16 +1460,42 @@ impl<'a, 'b, S: OutputSink> ParseEvents<'a> for StreamEmitter<'a, 'b, S> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct CommentSpan {
+    start: u32,
+    len: u32,
+}
+
+impl CommentSpan {
+    const EMPTY: Self = Self { start: 0, len: 0 };
+
+    #[inline(always)]
+    fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
+
+#[inline(always)]
+fn span_slice<'b, 'a>(arena: &'b [CommentPiece<'a>], span: CommentSpan) -> &'b [CommentPiece<'a>] {
+    if span.len == 0 {
+        &[]
+    } else {
+        let start = span.start as usize;
+        let end = start + (span.len as usize);
+        &arena[start..end]
+    }
+}
+
 struct SortedArrayItem<'a> {
-    leading_comments: Vec<CommentPiece<'a>>,
-    trailing_comments: Vec<CommentPiece<'a>>,
+    leading_comments: CommentSpan,
+    trailing_comments: CommentSpan,
     value: SortedValue<'a>,
 }
 
 struct SortedEntry<'a> {
-    leading_comments: Vec<CommentPiece<'a>>,
-    trailing_comments: Vec<CommentPiece<'a>>,
-    sort_key: Cow<'a, str>,
+    leading_comments: CommentSpan,
+    trailing_comments: CommentSpan,
+    sort_key: Cow<'a, [u8]>,
     raw_key: &'a [u8],
     key_pos: usize,
     value: SortedValue<'a>,
@@ -1159,38 +1504,40 @@ struct SortedEntry<'a> {
 enum SortedValue<'a> {
     Raw(&'a [u8]),
     Array {
-        open_comments: Vec<CommentPiece<'a>>,
+        open_comments: CommentSpan,
         items: Vec<SortedArrayItem<'a>>,
-        inner_trailing_comments: Vec<CommentPiece<'a>>,
+        inner_trailing_comments: CommentSpan,
     },
     Object {
-        open_comments: Vec<CommentPiece<'a>>,
+        open_comments: CommentSpan,
         entries: Vec<SortedEntry<'a>>,
-        inner_trailing_comments: Vec<CommentPiece<'a>>,
+        inner_trailing_comments: CommentSpan,
     },
 }
 
 enum SortBuildFrame<'a> {
     Object {
-        open_comments: Vec<CommentPiece<'a>>,
+        open_comments: CommentSpan,
         entries: Vec<SortedEntry<'a>>,
-        pending_leading: Vec<CommentPiece<'a>>,
-        pending_key: (Cow<'a, str>, &'a [u8], usize),
+        pending_leading: CommentSpan,
+        pending_key: (Cow<'a, [u8]>, &'a [u8], usize),
     },
     Array {
-        open_comments: Vec<CommentPiece<'a>>,
+        open_comments: CommentSpan,
         items: Vec<SortedArrayItem<'a>>,
-        pending_leading: Vec<CommentPiece<'a>>,
+        pending_leading: CommentSpan,
     },
 }
 
-/// Bounded DOM builder for `--sort-keys` that tracks in-memory node and comment allocations and checks
-/// duplicate keys via adjacent sorted pairs without cloning keys or allocating `HashSet`s (IMP-04).
+/// Bounded DOM builder for `--sort-keys` using a compact `CommentSpan` arena (`OPT-7`),
+/// validated `&[u8]` / `Cow<[u8]>` sort keys (`OPT-1`), pre-sorted fast path, and zero-alloc
+/// `sort_unstable_by` duplicate detection (IMP-04).
 struct SortedDomBuilder<'a> {
     stack: Vec<SortBuildFrame<'a>>,
     current_val: Option<SortedValue<'a>>,
-    root_leading_comments: Vec<CommentPiece<'a>>,
-    root_trailing_comments: Vec<CommentPiece<'a>>,
+    comments_arena: Vec<CommentPiece<'a>>,
+    root_leading_comments: CommentSpan,
+    root_trailing_comments: CommentSpan,
     allocated_dom_bytes: usize,
     max_dom_bytes: usize,
 }
@@ -1198,10 +1545,11 @@ struct SortedDomBuilder<'a> {
 impl<'a> SortedDomBuilder<'a> {
     fn new(max_dom_bytes: usize) -> Self {
         Self {
-            stack: Vec::with_capacity(32),
+            stack: Vec::with_capacity(16),
             current_val: None,
-            root_leading_comments: Vec::new(),
-            root_trailing_comments: Vec::new(),
+            comments_arena: Vec::new(),
+            root_leading_comments: CommentSpan::EMPTY,
+            root_trailing_comments: CommentSpan::EMPTY,
             allocated_dom_bytes: 0,
             max_dom_bytes,
         }
@@ -1227,24 +1575,47 @@ impl<'a> SortedDomBuilder<'a> {
     }
 
     #[inline(always)]
-    fn charge_comments(
+    fn push_comments(
         &mut self,
         comments: &[CommentPiece<'a>],
         fallback_pos: usize,
         input: &'a [u8],
-    ) -> Result<(), SyntaxError> {
-        if !comments.is_empty() {
-            let pos = comments[0].pos;
-            let bytes = comments.len().saturating_mul(size_of::<CommentPiece<'a>>());
-            self.charge_dom_bytes(bytes, pos, input)?;
-        } else {
+    ) -> Result<CommentSpan, SyntaxError> {
+        if comments.is_empty() {
             let _ = fallback_pos;
+            return Ok(CommentSpan::EMPTY);
         }
-        Ok(())
+        let pos = comments[0].pos;
+        let bytes = comments.len().saturating_mul(size_of::<CommentPiece<'a>>());
+        self.charge_dom_bytes(bytes, pos, input)?;
+
+        let start = u32::try_from(self.comments_arena.len()).map_err(|_| {
+            SyntaxError::new(
+                "Formatted output exceeds maximum allowed buffer size",
+                pos,
+                input,
+            )
+        })?;
+        let len = u32::try_from(comments.len()).map_err(|_| {
+            SyntaxError::new(
+                "Formatted output exceeds maximum allowed buffer size",
+                pos,
+                input,
+            )
+        })?;
+        let _ = start.checked_add(len).ok_or_else(|| {
+            SyntaxError::new(
+                "Formatted output exceeds maximum allowed buffer size",
+                pos,
+                input,
+            )
+        })?;
+        self.comments_arena.extend_from_slice(comments);
+        Ok(CommentSpan { start, len })
     }
 
     #[inline(always)]
-    fn commit_object_entry(&mut self, trailing_comments: &[CommentPiece<'a>]) {
+    fn commit_object_entry(&mut self, trailing_span: CommentSpan) {
         let val = self.current_val.take().expect("Expected completed value");
         if let Some(SortBuildFrame::Object {
             entries,
@@ -1254,11 +1625,11 @@ impl<'a> SortedDomBuilder<'a> {
         }) = self.stack.last_mut()
         {
             let (sort_key, raw_key, key_pos) =
-                std::mem::replace(pending_key, (Cow::Borrowed(""), &[], 0));
+                std::mem::replace(pending_key, (Cow::Borrowed(&[]), &[], 0));
             let leading_comments = std::mem::take(pending_leading);
             entries.push(SortedEntry {
                 leading_comments,
-                trailing_comments: trailing_comments.to_vec(),
+                trailing_comments: trailing_span,
                 sort_key,
                 raw_key,
                 key_pos,
@@ -1268,7 +1639,7 @@ impl<'a> SortedDomBuilder<'a> {
     }
 
     #[inline(always)]
-    fn commit_array_item(&mut self, trailing_comments: &[CommentPiece<'a>]) {
+    fn commit_array_item(&mut self, trailing_span: CommentSpan) {
         let val = self.current_val.take().expect("Expected completed value");
         if let Some(SortBuildFrame::Array {
             items,
@@ -1279,7 +1650,7 @@ impl<'a> SortedDomBuilder<'a> {
             let leading_comments = std::mem::take(pending_leading);
             items.push(SortedArrayItem {
                 leading_comments,
-                trailing_comments: trailing_comments.to_vec(),
+                trailing_comments: trailing_span,
                 value: val,
             });
         }
@@ -1307,8 +1678,7 @@ impl<'a> ParseEvents<'a> for SortedDomBuilder<'a> {
         comments: &[CommentPiece<'a>],
         input: &'a [u8],
     ) -> Result<(), SyntaxError> {
-        self.charge_comments(comments, 0, input)?;
-        self.root_leading_comments.extend_from_slice(comments);
+        self.root_leading_comments = self.push_comments(comments, 0, input)?;
         Ok(())
     }
 
@@ -1321,11 +1691,11 @@ impl<'a> ParseEvents<'a> for SortedDomBuilder<'a> {
         input: &'a [u8],
     ) -> Result<(), SyntaxError> {
         self.charge_dom_bytes(size_of::<SortedValue<'a>>(), open_pos, input)?;
-        self.charge_comments(comments, open_pos, input)?;
+        let inner_trailing_comments = self.push_comments(comments, open_pos, input)?;
         self.current_val = Some(SortedValue::Object {
-            open_comments: Vec::new(),
+            open_comments: CommentSpan::EMPTY,
             entries: Vec::new(),
-            inner_trailing_comments: comments.to_vec(),
+            inner_trailing_comments,
         });
         Ok(())
     }
@@ -1339,12 +1709,12 @@ impl<'a> ParseEvents<'a> for SortedDomBuilder<'a> {
         first_key: KeyToken<'a>,
         input: &'a [u8],
     ) -> Result<(), SyntaxError> {
-        self.charge_comments(open_comments, open_pos, input)?;
-        self.charge_comments(first_leading, first_key.key_pos, input)?;
+        let open_span = self.push_comments(open_comments, open_pos, input)?;
+        let first_lead_span = self.push_comments(first_leading, first_key.key_pos, input)?;
         let sort_key = decode_json_key_token(first_key);
         let owned_len = match &sort_key {
             Cow::Borrowed(_) => 0,
-            Cow::Owned(s) => s.len(),
+            Cow::Owned(v) => v.len(),
         };
         self.charge_dom_bytes(
             size_of::<SortedEntry<'a>>().saturating_add(owned_len),
@@ -1352,9 +1722,9 @@ impl<'a> ParseEvents<'a> for SortedDomBuilder<'a> {
             input,
         )?;
         self.stack.push(SortBuildFrame::Object {
-            open_comments: open_comments.to_vec(),
+            open_comments: open_span,
             entries: Vec::new(),
-            pending_leading: first_leading.to_vec(),
+            pending_leading: first_lead_span,
             pending_key: (sort_key, first_key.slice, first_key.key_pos),
         });
         Ok(())
@@ -1369,13 +1739,13 @@ impl<'a> ParseEvents<'a> for SortedDomBuilder<'a> {
         next_key: KeyToken<'a>,
         input: &'a [u8],
     ) -> Result<(), SyntaxError> {
-        self.charge_comments(prev_trailing, comma_pos, input)?;
-        self.charge_comments(next_leading, next_key.key_pos, input)?;
-        self.commit_object_entry(prev_trailing);
+        let prev_trail_span = self.push_comments(prev_trailing, comma_pos, input)?;
+        let next_lead_span = self.push_comments(next_leading, next_key.key_pos, input)?;
+        self.commit_object_entry(prev_trail_span);
         let sort_key = decode_json_key_token(next_key);
         let owned_len = match &sort_key {
             Cow::Borrowed(_) => 0,
-            Cow::Owned(s) => s.len(),
+            Cow::Owned(v) => v.len(),
         };
         let entry_key_overhead = size_of::<SortedEntry<'a>>() - size_of::<SortedValue<'a>>();
         self.charge_dom_bytes(
@@ -1389,7 +1759,7 @@ impl<'a> ParseEvents<'a> for SortedDomBuilder<'a> {
             ..
         }) = self.stack.last_mut()
         {
-            *pending_leading = next_leading.to_vec();
+            *pending_leading = next_lead_span;
             *pending_key = (sort_key, next_key.slice, next_key.key_pos);
         }
         Ok(())
@@ -1403,43 +1773,48 @@ impl<'a> ParseEvents<'a> for SortedDomBuilder<'a> {
         inner_trailing: &[CommentPiece<'a>],
         input: &'a [u8],
     ) -> Result<(), SyntaxError> {
-        self.charge_comments(last_trailing, close_pos, input)?;
-        self.charge_comments(inner_trailing, close_pos, input)?;
-        self.commit_object_entry(last_trailing);
+        let last_trail_span = self.push_comments(last_trailing, close_pos, input)?;
+        let inner_trail_span = self.push_comments(inner_trailing, close_pos, input)?;
+        self.commit_object_entry(last_trail_span);
         if let Some(SortBuildFrame::Object {
             open_comments,
             mut entries,
             ..
         }) = self.stack.pop()
         {
-            entries.sort_by(|a, b| {
-                a.sort_key
-                    .as_ref()
-                    .cmp(b.sort_key.as_ref())
-                    .then_with(|| a.key_pos.cmp(&b.key_pos))
-            });
-            // Detect duplicate keys in adjacent sorted order and report the earliest duplicate key_pos (IMP-04)
-            let mut earliest_dup_pos: Option<usize> = None;
-            for pair in entries.windows(2) {
-                if pair[0].sort_key == pair[1].sort_key {
-                    let dup_pos = pair[1].key_pos;
-                    earliest_dup_pos = Some(match earliest_dup_pos {
-                        Some(prev) => prev.min(dup_pos),
-                        None => dup_pos,
-                    });
+            let already_strictly_sorted = entries
+                .windows(2)
+                .all(|w| w[0].sort_key.as_ref() < w[1].sort_key.as_ref());
+            if !already_strictly_sorted {
+                entries.sort_unstable_by(|a, b| {
+                    a.sort_key
+                        .as_ref()
+                        .cmp(b.sort_key.as_ref())
+                        .then_with(|| a.key_pos.cmp(&b.key_pos))
+                });
+                // Detect duplicate keys in adjacent sorted order and report the earliest duplicate key_pos (IMP-04)
+                let mut earliest_dup_pos: Option<usize> = None;
+                for pair in entries.windows(2) {
+                    if pair[0].sort_key == pair[1].sort_key {
+                        let dup_pos = pair[1].key_pos;
+                        earliest_dup_pos = Some(match earliest_dup_pos {
+                            Some(prev) => prev.min(dup_pos),
+                            None => dup_pos,
+                        });
+                    }
                 }
-            }
-            if let Some(dup_pos) = earliest_dup_pos {
-                return Err(SyntaxError::new(
-                    "Duplicate object key is not allowed in JSON object",
-                    dup_pos,
-                    input,
-                ));
+                if let Some(dup_pos) = earliest_dup_pos {
+                    return Err(SyntaxError::new(
+                        "Duplicate object key is not allowed in JSON object",
+                        dup_pos,
+                        input,
+                    ));
+                }
             }
             self.current_val = Some(SortedValue::Object {
                 open_comments,
                 entries,
-                inner_trailing_comments: inner_trailing.to_vec(),
+                inner_trailing_comments: inner_trail_span,
             });
         }
         Ok(())
@@ -1454,11 +1829,11 @@ impl<'a> ParseEvents<'a> for SortedDomBuilder<'a> {
         input: &'a [u8],
     ) -> Result<(), SyntaxError> {
         self.charge_dom_bytes(size_of::<SortedValue<'a>>(), open_pos, input)?;
-        self.charge_comments(comments, open_pos, input)?;
+        let inner_trailing_comments = self.push_comments(comments, open_pos, input)?;
         self.current_val = Some(SortedValue::Array {
-            open_comments: Vec::new(),
+            open_comments: CommentSpan::EMPTY,
             items: Vec::new(),
-            inner_trailing_comments: comments.to_vec(),
+            inner_trailing_comments,
         });
         Ok(())
     }
@@ -1477,12 +1852,12 @@ impl<'a> ParseEvents<'a> for SortedDomBuilder<'a> {
             open_pos,
             input,
         )?;
-        self.charge_comments(open_comments, open_pos, input)?;
-        self.charge_comments(first_leading, open_pos, input)?;
+        let open_span = self.push_comments(open_comments, open_pos, input)?;
+        let first_lead_span = self.push_comments(first_leading, open_pos, input)?;
         self.stack.push(SortBuildFrame::Array {
-            open_comments: open_comments.to_vec(),
+            open_comments: open_span,
             items: Vec::new(),
-            pending_leading: first_leading.to_vec(),
+            pending_leading: first_lead_span,
         });
         Ok(())
     }
@@ -1498,14 +1873,14 @@ impl<'a> ParseEvents<'a> for SortedDomBuilder<'a> {
     ) -> Result<(), SyntaxError> {
         let item_overhead = size_of::<SortedArrayItem<'a>>() - size_of::<SortedValue<'a>>();
         self.charge_dom_bytes(item_overhead, next_pos, input)?;
-        self.charge_comments(prev_trailing, comma_pos, input)?;
-        self.charge_comments(next_leading, next_pos, input)?;
-        self.commit_array_item(prev_trailing);
+        let prev_trail_span = self.push_comments(prev_trailing, comma_pos, input)?;
+        let next_lead_span = self.push_comments(next_leading, next_pos, input)?;
+        self.commit_array_item(prev_trail_span);
         if let Some(SortBuildFrame::Array {
             pending_leading, ..
         }) = self.stack.last_mut()
         {
-            *pending_leading = next_leading.to_vec();
+            *pending_leading = next_lead_span;
         }
         Ok(())
     }
@@ -1518,9 +1893,9 @@ impl<'a> ParseEvents<'a> for SortedDomBuilder<'a> {
         inner_trailing: &[CommentPiece<'a>],
         input: &'a [u8],
     ) -> Result<(), SyntaxError> {
-        self.charge_comments(last_trailing, close_pos, input)?;
-        self.charge_comments(inner_trailing, close_pos, input)?;
-        self.commit_array_item(last_trailing);
+        let last_trail_span = self.push_comments(last_trailing, close_pos, input)?;
+        let inner_trail_span = self.push_comments(inner_trailing, close_pos, input)?;
+        self.commit_array_item(last_trail_span);
         if let Some(SortBuildFrame::Array {
             open_comments,
             items,
@@ -1530,7 +1905,7 @@ impl<'a> ParseEvents<'a> for SortedDomBuilder<'a> {
             self.current_val = Some(SortedValue::Array {
                 open_comments,
                 items,
-                inner_trailing_comments: inner_trailing.to_vec(),
+                inner_trailing_comments: inner_trail_span,
             });
         }
         Ok(())
@@ -1555,9 +1930,7 @@ impl<'a> ParseEvents<'a> for SortedDomBuilder<'a> {
         end_pos: usize,
         input: &'a [u8],
     ) -> Result<(), SyntaxError> {
-        self.charge_comments(trailing_comments, end_pos, input)?;
-        self.root_trailing_comments
-            .extend_from_slice(trailing_comments);
+        self.root_trailing_comments = self.push_comments(trailing_comments, end_pos, input)?;
         Ok(())
     }
 }
@@ -1600,81 +1973,108 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// Scans RFC 8259 insignificant whitespace (`0x20`, `0x09`, `0x0A`, `0x0D`) with an 8-byte
-    /// SWAR fast-path and, when `self.allow_comments` is enabled, `//` single-line and `/* ... */`
-    /// block comments (PERF-04).
-    #[inline]
+    /// Scans RFC 8259 insignificant whitespace (`0x20`, `0x09`, `0x0A`, `0x0D`) and JSONC comments
+    /// with 1-byte/2-byte inline non-trivia fast-exits, 4-way multi-whitespace SIMD, and lazy
+    /// `saw_newline` evaluation only when `/` is encountered (`OPT-2` / PERF-04 / PERF-09).
+    #[inline(always)]
     fn scan_trivia(
         &mut self,
         has_prev_token: bool,
         out: &mut Vec<CommentPiece<'a>>,
     ) -> Result<(), SyntaxError> {
-        let mut saw_newline = !has_prev_token;
+        let Some(&b0) = self.input.get(self.pos) else {
+            return Ok(());
+        };
+        // 1-byte non-trivia fast-exit (covers minified JSON, colons, commas, closing brackets)
+        if b0 > b' ' && b0 != b'/' {
+            return Ok(());
+        }
+        // 2-byte single-space fast-exit (covers `": "` after colons and `", "` inline separators)
+        if b0 == b' ' {
+            match self.input.get(self.pos + 1) {
+                Some(&b1) if b1 > b' ' && b1 != b'/' => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                None => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
 
-        while self.pos < self.input.len() {
-            // Hardware SIMD (AVX2 / NEON) + 8-byte SWAR fast-path for contiguous space runs (PERF-04 / PERF-09)
-            self.pos += skip_ascii_spaces(&self.input[self.pos..]);
+        let initial_ws_start = self.pos;
+        self.pos += skip_rfc8259_whitespace(&self.input[self.pos..]);
+        if self.pos >= self.input.len() || self.input[self.pos] != b'/' {
+            return Ok(());
+        }
 
-            if self.pos >= self.input.len() {
-                break;
+        self.scan_trivia_comments(has_prev_token, initial_ws_start, out)
+    }
+
+    fn scan_trivia_comments(
+        &mut self,
+        has_prev_token: bool,
+        initial_ws_start: usize,
+        out: &mut Vec<CommentPiece<'a>>,
+    ) -> Result<(), SyntaxError> {
+        let mut saw_newline =
+            !has_prev_token || self.input[initial_ws_start..self.pos].contains(&b'\n');
+
+        while self.pos < self.input.len() && self.input[self.pos] == b'/' {
+            if !self.allow_comments && !self.fix {
+                return Err(self.err("Comments are not allowed in strict RFC 8259 mode", self.pos));
+            }
+            let comment_pos = self.pos;
+            let inline_with_prev = !saw_newline;
+            let next = self.input.get(self.pos + 1).copied();
+            let raw = match next {
+                Some(b'/') => {
+                    let slice = self.scan_line_comment()?;
+                    saw_newline = true;
+                    slice
+                }
+                Some(b'*') => {
+                    let slice = self.scan_block_comment()?;
+                    if slice.contains(&b'\n') {
+                        saw_newline = true;
+                    }
+                    slice
+                }
+                _ => {
+                    return Err(self.err(
+                        "Unexpected '/' in JSON input, expected '//' or '/*'",
+                        self.pos,
+                    ));
+                }
+            };
+            if self.allow_comments {
+                let next_bytes = out
+                    .len()
+                    .saturating_add(1)
+                    .saturating_mul(size_of::<CommentPiece<'a>>());
+                if next_bytes > self.max_scratch_bytes {
+                    return Err(self.err(
+                        "Formatted output exceeds maximum allowed buffer size",
+                        comment_pos,
+                    ));
+                }
+                out.push(CommentPiece {
+                    raw,
+                    pos: comment_pos,
+                    inline_with_prev,
+                });
             }
 
-            match self.input[self.pos] {
-                b' ' | b'\t' | b'\r' => {
-                    self.pos += 1;
-                }
-                b'\n' => {
-                    self.pos += 1;
-                    saw_newline = true;
-                }
-                b'/' => {
-                    if !self.allow_comments && !self.fix {
-                        return Err(
-                            self.err("Comments are not allowed in strict RFC 8259 mode", self.pos)
-                        );
-                    }
-                    let comment_pos = self.pos;
-                    let inline_with_prev = !saw_newline;
-                    let next = self.input.get(self.pos + 1).copied();
-                    let raw = match next {
-                        Some(b'/') => {
-                            let slice = self.scan_line_comment()?;
-                            saw_newline = true;
-                            slice
-                        }
-                        Some(b'*') => {
-                            let slice = self.scan_block_comment()?;
-                            if slice.contains(&b'\n') {
-                                saw_newline = true;
-                            }
-                            slice
-                        }
-                        _ => {
-                            return Err(self.err(
-                                "Unexpected '/' in JSON input, expected '//' or '/*'",
-                                self.pos,
-                            ));
-                        }
-                    };
-                    if self.allow_comments {
-                        let next_bytes = out
-                            .len()
-                            .saturating_add(1)
-                            .saturating_mul(size_of::<CommentPiece<'a>>());
-                        if next_bytes > self.max_scratch_bytes {
-                            return Err(self.err(
-                                "Formatted output exceeds maximum allowed buffer size",
-                                comment_pos,
-                            ));
-                        }
-                        out.push(CommentPiece {
-                            raw,
-                            pos: comment_pos,
-                            inline_with_prev,
-                        });
-                    }
-                }
-                _ => break,
+            let ws_start = self.pos;
+            self.pos += skip_rfc8259_whitespace(&self.input[self.pos..]);
+            if self.pos < self.input.len()
+                && self.input[self.pos] == b'/'
+                && !saw_newline
+                && self.input[ws_start..self.pos].contains(&b'\n')
+            {
+                saw_newline = true;
             }
         }
 
@@ -1790,7 +2190,7 @@ impl<'a> Scanner<'a> {
         let mut trivia_b: Vec<CommentPiece<'a>> = Vec::new();
         let mut combined_inline: Vec<CommentPiece<'a>> = Vec::new();
         let mut combined_leading: Vec<CommentPiece<'a>> = Vec::new();
-        let mut inline_items: Vec<&'a [u8]> = Vec::new();
+        let mut inline_steps: Vec<InlineScalarStep<'a>> = Vec::new();
 
         self.scan_trivia(false, &mut trivia_a)?;
         if self.pos >= self.input.len() {
@@ -1888,10 +2288,10 @@ impl<'a> Scanner<'a> {
                             if self.try_emit_inline_scalar_array(
                                 open_pos,
                                 budget,
-                                &mut inline_items,
+                                &mut inline_steps,
                                 events,
                             )? {
-                                break; // Completed inline scalar `[a, b, c]` value
+                                break; // Completed inline `[a, b]` or emitted validated scalar prefix
                             }
                         }
                         events.on_open_array(open_pos, &[], &[], self.input)?;
@@ -2216,48 +2616,46 @@ impl<'a> Scanner<'a> {
 
     #[inline(always)]
     fn skip_ws_no_comments(&mut self) -> bool {
-        while self.pos < self.input.len() {
-            self.pos += skip_ascii_spaces(&self.input[self.pos..]);
+        loop {
+            self.pos += skip_rfc8259_whitespace(&self.input[self.pos..]);
             if self.pos >= self.input.len() {
-                break;
+                return true;
             }
-            match self.input[self.pos] {
-                b' ' | b'\t' | b'\r' | b'\n' => {
-                    self.pos += 1;
-                }
-                b'/' => {
-                    if !self.allow_comments && self.fix {
-                        match self.input.get(self.pos + 1).copied() {
-                            Some(b'/') => {
-                                if self.scan_line_comment().is_err() {
-                                    return false;
-                                }
+            if self.input[self.pos] == b'/' {
+                if !self.allow_comments && self.fix {
+                    match self.input.get(self.pos + 1).copied() {
+                        Some(b'/') => {
+                            if self.scan_line_comment().is_err() {
+                                return false;
                             }
-                            Some(b'*') => {
-                                if self.scan_block_comment().is_err() {
-                                    return false;
-                                }
-                            }
-                            _ => return false,
                         }
-                    } else {
-                        return false;
+                        Some(b'*') => {
+                            if self.scan_block_comment().is_err() {
+                                return false;
+                            }
+                        }
+                        _ => return false,
                     }
+                } else {
+                    return false;
                 }
-                _ => break,
+            } else {
+                return true;
             }
         }
-        true
     }
 
-    /// Bounded $O(1)$ scalar-only lookahead probe for width-aware inline array formatting.
-    /// Immediately bails out and restores `self.pos` on any nested `{`/`[`, `/` comment,
-    /// syntax error, or element that pushes the inline length past `budget`.
+    /// Zero-allocation, zero-rescan scalar array formatter (`OPT-6`).
+    /// Emits `[a, b, c]` inline when all elements are comment-free scalars within `budget`.
+    /// If `>= 1` valid scalar items were already scanned before overflowing `budget` (or hitting
+    /// a nested container, comment, or trailing error), emits the validated prefix structurally
+    /// and leaves `self.pos` right after the last emitted scalar so the main container loop
+    /// continues without rescanning a single byte.
     fn try_emit_inline_scalar_array<E: ParseEvents<'a>>(
         &mut self,
         open_pos: usize,
         budget: usize,
-        inline_items: &mut Vec<&'a [u8]>,
+        inline_steps: &mut Vec<InlineScalarStep<'a>>,
         events: &mut E,
     ) -> Result<bool, SyntaxError> {
         let budget = budget.min(MAX_LINE_WIDTH);
@@ -2266,73 +2664,67 @@ impl<'a> Scanner<'a> {
         }
 
         let saved_pos = self.pos;
-        inline_items.clear();
+        inline_steps.clear();
         let mut inline_len = 2usize; // '[' and ']'
+        let mut after_last_item_pos = saved_pos;
+        let mut prev_comma_pos = 0usize;
 
         loop {
             if self.pos >= self.input.len() {
-                self.pos = saved_pos;
-                return Ok(false);
+                break;
             }
 
             let b = self.input[self.pos];
             if b == b'{' || b == b'[' || b == b']' || b == b'/' {
-                self.pos = saved_pos;
-                return Ok(false);
+                break;
             }
 
-            let sep_len = if inline_items.is_empty() { 0 } else { 2 }; // ", "
+            let sep_len = if inline_steps.is_empty() { 0 } else { 2 }; // ", "
             if inline_len.saturating_add(sep_len) >= budget {
-                self.pos = saved_pos;
-                return Ok(false);
+                break;
             }
-            inline_len += sep_len;
-            let rem_budget = budget - inline_len;
 
             let item_start = self.pos;
-            let window_end = item_start
-                .saturating_add(rem_budget)
-                .saturating_add(1)
-                .min(self.input.len());
-            let mut sub = Scanner {
-                input: &self.input[..window_end],
-                pos: item_start,
-                allow_comments: self.allow_comments,
-                fix: self.fix,
-                max_scratch_bytes: self.max_scratch_bytes,
-                last_string_has_escapes: false,
-                defer_line_col: true,
+            let prev_defer = self.defer_line_col;
+            self.defer_line_col = true;
+            let prim_res = self.scan_primitive();
+            self.defer_line_col = prev_defer;
+
+            let Ok(slice) = prim_res else {
+                break;
             };
-            let Ok(slice) = sub.scan_primitive() else {
-                self.pos = saved_pos;
-                return Ok(false);
-            };
-            if slice.len() > rem_budget {
-                self.pos = saved_pos;
-                return Ok(false);
+
+            inline_steps.push(InlineScalarStep {
+                slice,
+                item_pos: item_start,
+                prev_comma_pos,
+            });
+            after_last_item_pos = self.pos;
+
+            inline_len = inline_len
+                .saturating_add(sep_len)
+                .saturating_add(slice.len());
+            if inline_len > budget {
+                break;
             }
-            self.pos = sub.pos;
-            inline_len += slice.len();
-            inline_items.push(slice);
 
             if !self.skip_ws_no_comments() || self.pos >= self.input.len() {
-                self.pos = saved_pos;
-                return Ok(false);
+                break;
             }
 
             match self.input[self.pos] {
                 b',' => {
+                    prev_comma_pos = self.pos;
                     self.pos += 1;
                     if !self.skip_ws_no_comments() || self.pos >= self.input.len() {
-                        self.pos = saved_pos;
-                        return Ok(false);
+                        break;
                     }
                     if self.fix && self.input[self.pos] == b']' {
                         let close_pos = self.pos;
                         self.pos += 1;
                         events.on_inline_scalar_array(
                             open_pos,
-                            inline_items,
+                            inline_steps,
                             close_pos,
                             self.input,
                         )?;
@@ -2342,15 +2734,29 @@ impl<'a> Scanner<'a> {
                 b']' => {
                     let close_pos = self.pos;
                     self.pos += 1;
-                    events.on_inline_scalar_array(open_pos, inline_items, close_pos, self.input)?;
+                    events.on_inline_scalar_array(open_pos, inline_steps, close_pos, self.input)?;
                     return Ok(true);
                 }
                 _ => {
-                    self.pos = saved_pos;
-                    return Ok(false);
+                    break;
                 }
             }
         }
+
+        if inline_steps.is_empty() {
+            self.pos = saved_pos;
+            return Ok(false);
+        }
+
+        self.pos = after_last_item_pos;
+        events.on_open_array(open_pos, &[], &[], self.input)?;
+        for (idx, step) in inline_steps.iter().enumerate() {
+            if idx > 0 {
+                events.on_array_comma(step.prev_comma_pos, &[], &[], step.item_pos, self.input)?;
+            }
+            events.on_primitive(step.slice, step.item_pos, self.input)?;
+        }
+        Ok(true)
     }
 
     #[inline(always)]
@@ -2365,13 +2771,11 @@ impl<'a> Scanner<'a> {
         if self.pos >= self.input.len() || self.input[self.pos] != b':' {
             return Err(self.err("Expected ':' after object key", self.pos));
         }
-        let colon_pos = self.pos;
         self.pos += 1;
         self.scan_trivia(false, leading_comments)?;
         Ok(KeyToken {
             slice,
             key_pos,
-            colon_pos,
             has_escapes,
         })
     }
@@ -2427,8 +2831,9 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// Strict RFC 8259 number state machine:
+    /// Strict RFC 8259 number state machine (`OPT-5` `NUM_FAST_DELIM` fast-return):
     /// `[-]? (0 | [1-9][0-9]*) (\.[0-9]+)? ([eE][+-]?[0-9]+)?`
+    #[inline]
     fn scan_number(&mut self) -> Result<&'a [u8], SyntaxError> {
         let start = self.pos;
 
@@ -2448,7 +2853,10 @@ impl<'a> Scanner<'a> {
         match self.input[self.pos] {
             b'0' => {
                 self.pos += 1;
-                if self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
+                if self.pos >= self.input.len() || NUM_FAST_DELIM[self.input[self.pos] as usize] {
+                    return Ok(&self.input[start..self.pos]);
+                }
+                if self.input[self.pos].is_ascii_digit() {
                     return Err(self.err("Leading zeros are not allowed in JSON numbers", start));
                 }
             }
@@ -2456,6 +2864,9 @@ impl<'a> Scanner<'a> {
                 self.pos += 1;
                 while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
                     self.pos += 1;
+                }
+                if self.pos >= self.input.len() || NUM_FAST_DELIM[self.input[self.pos] as usize] {
+                    return Ok(&self.input[start..self.pos]);
                 }
             }
             _ => {
@@ -2472,8 +2883,12 @@ impl<'a> Scanner<'a> {
                     dot_pos,
                 ));
             }
+            self.pos += 1;
             while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
                 self.pos += 1;
+            }
+            if self.pos >= self.input.len() || NUM_FAST_DELIM[self.input[self.pos] as usize] {
+                return Ok(&self.input[start..self.pos]);
             }
         }
 
@@ -2493,6 +2908,7 @@ impl<'a> Scanner<'a> {
                     exp_pos,
                 ));
             }
+            self.pos += 1;
             while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
                 self.pos += 1;
             }
@@ -2634,6 +3050,48 @@ fn has_avx2() -> bool {
     }
 }
 
+/// Returns the exact index `0..=8` of the first byte in `chunk` that is NOT a plain unescaped
+/// JSON ASCII byte (`0x20..=0x7F` excluding `"` `0x22` and `\` `0x5C`) (`OPT-3`).
+///
+/// Inductive borrow-freedom invariant on little-endian `u64`:
+/// For every valid byte `b_k` (`0x20..=0x7F`, `!= 0x22`, `!= 0x5C`) preceding the first stop byte `j`:
+/// - `b_k - 0x20` is in `0x00..=0x5F` (bit 7 == 0, borrow out == 0).
+/// - `(b_k ^ 0x22) - 0x01` and `(b_k ^ 0x5C) - 0x01` are in `0x00..=0x7E` (bit 7 == 0, borrow out == 0).
+///
+/// Hence incoming borrows into lane `j` are identically `0`, and bit `8*j + 7` is the lowest set bit in `mask`.
+#[inline(always)]
+pub(crate) fn first_plain_ascii_string_stop_swar(chunk: [u8; 8]) -> usize {
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    const LOW_ONES: u64 = 0x0101_0101_0101_0101;
+    const SPACES: u64 = 0x2020_2020_2020_2020;
+    const QUOTES: u64 = 0x2222_2222_2222_2222;
+    const BACKSLASHES: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+    let v = u64::from_le_bytes(chunk);
+    let xq = v ^ QUOTES;
+    let xb = v ^ BACKSLASHES;
+    let mask = (v | v.wrapping_sub(SPACES) | xq.wrapping_sub(LOW_ONES) | xb.wrapping_sub(LOW_ONES))
+        & HIGH_BITS;
+    if mask == 0 {
+        8
+    } else {
+        (mask.trailing_zeros() as usize) >> 3
+    }
+}
+
+#[inline(always)]
+fn skip_plain_ascii_string_scalar(bytes: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !(0x20..0x80).contains(&b) || b == b'"' || b == b'\\' {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn skip_plain_ascii_string_bytes_avx2(bytes: &[u8]) -> usize {
@@ -2644,8 +3102,9 @@ unsafe fn skip_plain_ascii_string_bytes_avx2(bytes: &[u8]) -> usize {
     let v_space = _mm256_set1_epi8(0x20);
 
     while i + 32 <= bytes.len() {
-        // SAFETY: `i + 32 <= bytes.len()` is checked by the loop condition, and
-        // `_mm256_loadu_si256` supports unaligned loads at any byte alignment.
+        // SAFETY: `i + 32 <= bytes.len()` is verified by the loop condition, so
+        // `bytes.as_ptr().add(i)` is non-null, in-bounds of `bytes`, and points to at least
+        // 32 initialized bytes; `_mm256_loadu_si256` supports unaligned byte pointers.
         let chunk = unsafe { _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i) };
         let eq_quote = _mm256_cmpeq_epi8(chunk, v_quote);
         let eq_bslash = _mm256_cmpeq_epi8(chunk, v_bslash);
@@ -2661,14 +3120,13 @@ unsafe fn skip_plain_ascii_string_bytes_avx2(bytes: &[u8]) -> usize {
     }
 
     while i + 8 <= bytes.len() {
-        let chunk = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
-        if is_plain_ascii_string_chunk(chunk) {
-            i += 8;
-        } else {
-            break;
+        let stop = first_plain_ascii_string_stop_swar(bytes[i..i + 8].try_into().unwrap());
+        i += stop;
+        if stop < 8 {
+            return i;
         }
     }
-    i
+    i + skip_plain_ascii_string_scalar(&bytes[i..])
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -2680,34 +3138,43 @@ unsafe fn skip_plain_ascii_string_bytes_neon(bytes: &[u8]) -> usize {
     let v_bslash = vdupq_n_u8(b'\\');
     let v_space = vdupq_n_s8(0x20);
     while i + 16 <= bytes.len() {
-        // SAFETY: `i + 16 <= bytes.len()` is checked by the loop condition, and
-        // `vld1q_u8` supports unaligned 16-byte loads on AArch64.
+        // SAFETY: `i + 16 <= bytes.len()` is verified by the loop condition, so
+        // `bytes.as_ptr().add(i)` is non-null, in-bounds of `bytes`, and points to at least
+        // 16 initialized bytes; `vld1q_u8` supports unaligned 16-byte loads on AArch64.
         let chunk = unsafe { vld1q_u8(bytes.as_ptr().add(i)) };
         let eq_quote = vceqq_u8(chunk, v_quote);
         let eq_bslash = vceqq_u8(chunk, v_bslash);
         let bad_range = vcltq_s8(vreinterpretq_s8_u8(chunk), v_space);
         let special = vorrq_u8(vorrq_u8(eq_quote, eq_bslash), bad_range);
-        if vmaxvq_u8(special) != 0 {
-            break;
+        #[cfg(target_endian = "little")]
+        {
+            let narrowed = vshrn_n_u16(vreinterpretq_u16_u8(special), 4);
+            let mask64 = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+            if mask64 != 0 {
+                return i + ((mask64.trailing_zeros() as usize) >> 2);
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            if vmaxvq_u8(special) != 0 {
+                break;
+            }
         }
         i += 16;
     }
 
     while i + 8 <= bytes.len() {
-        let chunk = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
-        if is_plain_ascii_string_chunk(chunk) {
-            i += 8;
-        } else {
-            break;
+        let stop = first_plain_ascii_string_stop_swar(bytes[i..i + 8].try_into().unwrap());
+        i += stop;
+        if stop < 8 {
+            return i;
         }
     }
-    i
+    i + skip_plain_ascii_string_scalar(&bytes[i..])
 }
 
-/// Skips contiguous plain ASCII string bytes (`0x20..=0x7F` excluding `"` and `\`) using
-/// 32-byte AVX2 on `x86_64`, 16-byte NEON on `aarch64`, and an 8-byte SWAR tail (PERF-09).
-#[inline(always)]
-pub(crate) fn skip_plain_ascii_string_bytes(bytes: &[u8]) -> usize {
+#[inline]
+fn skip_plain_ascii_string_bytes_long(bytes: &[u8]) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
         if bytes.len() >= 32 && has_avx2() {
@@ -2724,14 +3191,162 @@ pub(crate) fn skip_plain_ascii_string_bytes(bytes: &[u8]) -> usize {
     }
     let mut i = 0usize;
     while i + 8 <= bytes.len() {
-        let chunk = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
-        if is_plain_ascii_string_chunk(chunk) {
-            i += 8;
-        } else {
-            break;
+        let stop = first_plain_ascii_string_stop_swar(bytes[i..i + 8].try_into().unwrap());
+        i += stop;
+        if stop < 8 {
+            return i;
         }
     }
+    i + skip_plain_ascii_string_scalar(&bytes[i..])
+}
+
+/// Skips contiguous plain ASCII string bytes (`0x20..=0x7F` excluding `"` and `\`), peeling up to
+/// two 8-byte SWAR chunks (`16` bytes) inline so short JSON keys/values never pay out-of-line
+/// `#[target_feature]` ABI overhead, then dispatching to 32-byte AVX2 / 16-byte NEON (`OPT-3` / PERF-09).
+#[inline(always)]
+pub(crate) fn skip_plain_ascii_string_bytes(bytes: &[u8]) -> usize {
+    if bytes.len() < 8 {
+        return skip_plain_ascii_string_scalar(bytes);
+    }
+
+    let c0: [u8; 8] = bytes[0..8].try_into().unwrap();
+    let s0 = first_plain_ascii_string_stop_swar(c0);
+    if s0 < 8 {
+        return s0;
+    }
+    if bytes.len() < 16 {
+        return 8 + skip_plain_ascii_string_scalar(&bytes[8..]);
+    }
+
+    let c1: [u8; 8] = bytes[8..16].try_into().unwrap();
+    let s1 = first_plain_ascii_string_stop_swar(c1);
+    if s1 < 8 {
+        return 8 + s1;
+    }
+    if bytes.len() == 16 {
+        return 16;
+    }
+
+    16 + skip_plain_ascii_string_bytes_long(&bytes[16..])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn skip_rfc8259_whitespace_avx2(bytes: &[u8]) -> usize {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    let v_sp = _mm256_set1_epi8(b' ' as i8);
+    let v_tab = _mm256_set1_epi8(b'\t' as i8);
+    let v_lf = _mm256_set1_epi8(b'\n' as i8);
+    let v_cr = _mm256_set1_epi8(b'\r' as i8);
+
+    while i + 32 <= bytes.len() {
+        // SAFETY: `i + 32 <= bytes.len()` is verified by the loop condition, so
+        // `bytes.as_ptr().add(i)` is non-null, in-bounds of `bytes`, and points to at least
+        // 32 initialized bytes; `_mm256_loadu_si256` supports unaligned loads.
+        let chunk = unsafe { _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i) };
+        let ws0 = _mm256_or_si256(
+            _mm256_cmpeq_epi8(chunk, v_sp),
+            _mm256_cmpeq_epi8(chunk, v_tab),
+        );
+        let ws1 = _mm256_or_si256(
+            _mm256_cmpeq_epi8(chunk, v_lf),
+            _mm256_cmpeq_epi8(chunk, v_cr),
+        );
+        let is_ws = _mm256_or_si256(ws0, ws1);
+        let non_ws_mask = (_mm256_movemask_epi8(is_ws) as u32) ^ 0xFFFF_FFFF;
+        if non_ws_mask != 0 {
+            return i + (non_ws_mask.trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+
+    while i < bytes.len() && WS_TABLE[bytes[i] as usize] {
+        i += 1;
+    }
     i
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn skip_rfc8259_whitespace_neon(bytes: &[u8]) -> usize {
+    use std::arch::aarch64::*;
+    let mut i = 0usize;
+    let v_sp = vdupq_n_u8(b' ');
+    let v_tab = vdupq_n_u8(b'\t');
+    let v_lf = vdupq_n_u8(b'\n');
+    let v_cr = vdupq_n_u8(b'\r');
+
+    while i + 16 <= bytes.len() {
+        // SAFETY: `i + 16 <= bytes.len()` is verified by the loop condition, so
+        // `bytes.as_ptr().add(i)` is non-null, in-bounds of `bytes`, and points to at least
+        // 16 initialized bytes; `vld1q_u8` supports unaligned 16-byte loads on AArch64.
+        let chunk = unsafe { vld1q_u8(bytes.as_ptr().add(i)) };
+        let ws0 = vorrq_u8(vceqq_u8(chunk, v_sp), vceqq_u8(chunk, v_tab));
+        let ws1 = vorrq_u8(vceqq_u8(chunk, v_lf), vceqq_u8(chunk, v_cr));
+        let non_ws = vmvnq_u8(vorrq_u8(ws0, ws1));
+        #[cfg(target_endian = "little")]
+        {
+            let narrowed = vshrn_n_u16(vreinterpretq_u16_u8(non_ws), 4);
+            let mask64 = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+            if mask64 != 0 {
+                return i + ((mask64.trailing_zeros() as usize) >> 2);
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            if vmaxvq_u8(non_ws) != 0 {
+                break;
+            }
+        }
+        i += 16;
+    }
+
+    while i < bytes.len() && WS_TABLE[bytes[i] as usize] {
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn skip_rfc8259_whitespace_long(bytes: &[u8]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if bytes.len() >= 32 && has_avx2() {
+            // SAFETY: `has_avx2()` verified AVX2 support on the current CPU.
+            return unsafe { skip_rfc8259_whitespace_avx2(bytes) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if bytes.len() >= 16 {
+            // SAFETY: NEON is baseline mandatory on AArch64.
+            return unsafe { skip_rfc8259_whitespace_neon(bytes) };
+        }
+    }
+    let mut i = 0usize;
+    while i < bytes.len() && WS_TABLE[bytes[i] as usize] {
+        i += 1;
+    }
+    i
+}
+
+/// Skips contiguous RFC 8259 whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`), peeling up to 8 bytes
+/// inline via `WS_TABLE` before dispatching to 32-byte AVX2 or 16-byte NEON (`OPT-2`).
+#[inline(always)]
+pub(crate) fn skip_rfc8259_whitespace(bytes: &[u8]) -> usize {
+    let limit = bytes.len().min(8);
+    let mut i = 0usize;
+    while i < limit {
+        if !WS_TABLE[bytes[i] as usize] {
+            return i;
+        }
+        i += 1;
+    }
+    if bytes.len() <= 8 {
+        return i;
+    }
+    8 + skip_rfc8259_whitespace_long(&bytes[8..])
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2742,7 +3357,8 @@ unsafe fn skip_ascii_spaces_avx2(bytes: &[u8]) -> usize {
     let v_space = _mm256_set1_epi8(b' ' as i8);
 
     while i + 32 <= bytes.len() {
-        // SAFETY: `i + 32 <= bytes.len()` is checked by the loop condition.
+        // SAFETY: `i + 32 <= bytes.len()` is verified by the loop condition, and
+        // `_mm256_loadu_si256` supports unaligned loads.
         let chunk = unsafe { _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i) };
         let eq_space = _mm256_cmpeq_epi8(chunk, v_space);
         let non_space_mask = (_mm256_movemask_epi8(eq_space) as u32) ^ 0xFFFF_FFFF;
@@ -2773,11 +3389,24 @@ unsafe fn skip_ascii_spaces_neon(bytes: &[u8]) -> usize {
     let mut i = 0usize;
     let v_space = vdupq_n_u8(b' ');
     while i + 16 <= bytes.len() {
-        // SAFETY: `i + 16 <= bytes.len()` is checked by the loop condition.
+        // SAFETY: `i + 16 <= bytes.len()` is verified by the loop condition, and
+        // `vld1q_u8` supports unaligned 16-byte loads on AArch64.
         let chunk = unsafe { vld1q_u8(bytes.as_ptr().add(i)) };
         let eq_space = vceqq_u8(chunk, v_space);
-        if vminvq_u8(eq_space) != 0xFF {
-            break;
+        #[cfg(target_endian = "little")]
+        {
+            let non_space = vmvnq_u8(eq_space);
+            let narrowed = vshrn_n_u16(vreinterpretq_u16_u8(non_space), 4);
+            let mask64 = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+            if mask64 != 0 {
+                return i + ((mask64.trailing_zeros() as usize) >> 2);
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            if vminvq_u8(eq_space) != 0xFF {
+                break;
+            }
         }
         i += 16;
     }
@@ -2799,6 +3428,7 @@ unsafe fn skip_ascii_spaces_neon(bytes: &[u8]) -> usize {
 /// Skips contiguous ASCII space (`0x20`) runs using 32-byte AVX2 on `x86_64`,
 /// 16-byte NEON on `aarch64`, and an 8-byte SWAR tail (PERF-09).
 #[inline(always)]
+#[allow(dead_code)]
 pub(crate) fn skip_ascii_spaces(bytes: &[u8]) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
@@ -2830,7 +3460,14 @@ pub(crate) fn skip_ascii_spaces(bytes: &[u8]) -> usize {
 }
 
 /// Returns true if all 8 bytes in `chunk` are in `0x20..=0x7F` and none equal `"` (`0x22`) or `\` (`0x5C`).
+///
+/// Exactness / borrow-freedom invariant:
+/// `(chunk & HIGH_BITS) != 0` is checked first, ensuring every lane of `chunk` (and therefore
+/// `xor_quote` and `xor_bs`) is strictly in `0x00..=0x7F` (bit 7 == `0`). Hence no lane can exceed
+/// `0x7F`, subtracting `0x01` sets bit 7 (`0xFF`) at the lowest zero lane with incoming borrow `0`,
+/// and when all lanes are non-zero (`0x01..=0x7F`) every lane stays in `0x00..=0x7E` with zero borrow.
 #[inline(always)]
+#[allow(dead_code)]
 pub(crate) fn is_plain_ascii_string_chunk(chunk: u64) -> bool {
     const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
     const LOW_ONES: u64 = 0x0101_0101_0101_0101;
@@ -2841,7 +3478,7 @@ pub(crate) fn is_plain_ascii_string_chunk(chunk: u64) -> bool {
     if (chunk & HIGH_BITS) != 0 {
         return false;
     }
-    // Since all bytes have bit 7 == 0, subtracting 0x20 sets bit 7 iff byte < 0x20
+    // Since all bytes have bit 7 == 0, subtracting 0x20 sets bit 7 iff at least one byte < 0x20
     if (chunk.wrapping_sub(SPACES) & HIGH_BITS) != 0 {
         return false;
     }
@@ -2850,10 +3487,7 @@ pub(crate) fn is_plain_ascii_string_chunk(chunk: u64) -> bool {
         return false;
     }
     let xor_bs = chunk ^ BACKSLASHES;
-    if (xor_bs.wrapping_sub(LOW_ONES) & HIGH_BITS) != 0 {
-        return false;
-    }
-    true
+    (xor_bs.wrapping_sub(LOW_ONES) & HIGH_BITS) == 0
 }
 
 /// Returns true if all 8 bytes in `chunk` are plain printable ASCII (`0x20..=0x7F`),
@@ -2868,6 +3502,11 @@ fn is_plain_ascii_line_comment_chunk(chunk: u64) -> bool {
 
 /// Returns true if all 8 bytes in `chunk` are plain printable ASCII (`0x20..=0x7F`)
 /// and none equal `*` (`0x2A`).
+///
+/// Exactness / borrow-freedom invariant:
+/// `(chunk & HIGH_BITS) != 0` returns `false` first, so every byte of `chunk` and `xor_star`
+/// is strictly in `0x00..=0x7F` (never `> 0x80`). Subtracting `LOW_ONES` therefore sets bit 7
+/// in at least one lane iff at least one lane of `xor_star` is `0x00` (`b'*'`).
 #[inline(always)]
 fn is_plain_ascii_block_comment_chunk(chunk: u64) -> bool {
     const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
@@ -2888,12 +3527,12 @@ fn is_plain_ascii_block_comment_chunk(chunk: u64) -> bool {
 enum EmitFrame<'b, 'a> {
     Array {
         items: &'b [SortedArrayItem<'a>],
-        inner_trailing: &'b [CommentPiece<'a>],
+        inner_trailing: CommentSpan,
         index: usize,
     },
     Object {
         entries: &'b [SortedEntry<'a>],
-        inner_trailing: &'b [CommentPiece<'a>],
+        inner_trailing: CommentSpan,
         index: usize,
     },
 }
@@ -2926,25 +3565,27 @@ fn emit_sorted_standalone_comments<S: OutputSink>(
         if blank_line_before {
             out.push_byte(b'\n')?;
         }
+        let nl_indent = indent_table.newline_indent(depth);
         for c in comments {
-            out.push_byte(b'\n')?;
-            out.push_indent(indent_table, depth)?;
+            out.extend_slice(nl_indent)?;
             emit_comment_raw(out, c.raw)?;
         }
     }
     Ok(())
 }
 
-/// Iterative emitter for `SortedValue` backed by a heap `Vec<EmitFrame>`
-/// to avoid call-stack recursion up to depth 512 (TVEK-04 / CWE-674).
+/// Iterative emitter for `SortedValue` backed by a heap `Vec<EmitFrame>`, `CommentSpan` arena,
+/// and batched `OutputSink` slices to avoid call-stack recursion up to depth 512 (`OPT-4` / `OPT-7` / TVEK-04).
 fn emit_sorted_value_iterative<'b, 'a, S: OutputSink>(
     root: &'b SortedValue<'a>,
+    arena: &'b [CommentPiece<'a>],
     out: &mut S,
     options: &FormatOptions,
     indent_table: &IndentTable,
 ) -> Result<(), &'static str> {
     let minify = options.minify;
-    let mut stack: Vec<EmitFrame<'b, 'a>> = Vec::with_capacity(32);
+    let colon_sep: &[u8] = if minify { b":" } else { b": " };
+    let mut stack: Vec<EmitFrame<'b, 'a>> = Vec::with_capacity(16);
     let mut current: &'b SortedValue<'a> = root;
 
     'descend: loop {
@@ -2958,24 +3599,24 @@ fn emit_sorted_value_iterative<'b, 'a, S: OutputSink>(
                 inner_trailing_comments,
             } => {
                 if items.is_empty() {
-                    out.push_byte(b'[')?;
-                    if !minify && !inner_trailing_comments.is_empty() {
+                    if minify || inner_trailing_comments.is_empty() {
+                        out.extend_slice(b"[]")?;
+                    } else {
+                        out.push_byte(b'[')?;
                         let parent_depth = stack.len();
                         emit_sorted_standalone_comments(
                             out,
-                            inner_trailing_comments,
+                            span_slice(arena, *inner_trailing_comments),
                             indent_table,
                             parent_depth + 1,
                             false,
                             minify,
                         )?;
-                        out.push_byte(b'\n')?;
-                        out.push_indent(indent_table, parent_depth)?;
+                        out.extend_2(indent_table.newline_indent(parent_depth), b"]")?;
                     }
-                    out.push_byte(b']')?;
                 } else {
                     let line_width = options.line_width.min(MAX_LINE_WIDTH);
-                    let can_inline = if !minify
+                    let inline_total = if !minify
                         && line_width > 0
                         && open_comments.is_empty()
                         && inner_trailing_comments.is_empty()
@@ -3018,45 +3659,47 @@ fn emit_sorted_value_iterative<'b, 'a, S: OutputSink>(
                                     }
                                 }
                             }
-                            ok
+                            if ok {
+                                Some(inline_len)
+                            } else {
+                                None
+                            }
                         } else {
-                            false
+                            None
                         }
                     } else {
-                        false
+                        None
                     };
 
-                    if can_inline {
-                        out.push_byte(b'[')?;
-                        for (idx, item) in items.iter().enumerate() {
-                            if idx > 0 {
-                                out.extend_slice(b", ")?;
-                            }
-                            if let SortedValue::Raw(slice) = item.value {
-                                out.extend_slice(slice)?;
-                            }
-                        }
-                        out.push_byte(b']')?;
+                    if let Some(total) = inline_total {
+                        out.emit_sorted_inline_array(items, total)?;
                     } else {
-                        out.push_byte(b'[')?;
                         let child_depth = stack.len() + 1;
-                        emit_sorted_inline_comments(out, open_comments, minify)?;
                         let first = &items[0];
-                        emit_sorted_standalone_comments(
-                            out,
-                            &first.leading_comments,
-                            indent_table,
-                            child_depth,
-                            false,
-                            minify,
-                        )?;
-                        if !minify {
-                            out.push_byte(b'\n')?;
-                            out.push_indent(indent_table, child_depth)?;
+                        if open_comments.is_empty() && first.leading_comments.is_empty() {
+                            out.extend_2(b"[", indent_table.newline_indent(child_depth))?;
+                        } else {
+                            out.push_byte(b'[')?;
+                            emit_sorted_inline_comments(
+                                out,
+                                span_slice(arena, *open_comments),
+                                minify,
+                            )?;
+                            emit_sorted_standalone_comments(
+                                out,
+                                span_slice(arena, first.leading_comments),
+                                indent_table,
+                                child_depth,
+                                false,
+                                minify,
+                            )?;
+                            if !minify {
+                                out.extend_slice(indent_table.newline_indent(child_depth))?;
+                            }
                         }
                         stack.push(EmitFrame::Array {
                             items,
-                            inner_trailing: inner_trailing_comments,
+                            inner_trailing: *inner_trailing_comments,
                             index: 0,
                         });
                         current = &first.value;
@@ -3070,46 +3713,55 @@ fn emit_sorted_value_iterative<'b, 'a, S: OutputSink>(
                 inner_trailing_comments,
             } => {
                 if entries.is_empty() {
-                    out.push_byte(b'{')?;
-                    if !minify && !inner_trailing_comments.is_empty() {
+                    if minify || inner_trailing_comments.is_empty() {
+                        out.extend_slice(b"{}")?;
+                    } else {
+                        out.push_byte(b'{')?;
                         let parent_depth = stack.len();
                         emit_sorted_standalone_comments(
                             out,
-                            inner_trailing_comments,
+                            span_slice(arena, *inner_trailing_comments),
                             indent_table,
                             parent_depth + 1,
                             false,
                             minify,
                         )?;
-                        out.push_byte(b'\n')?;
-                        out.push_indent(indent_table, parent_depth)?;
+                        out.extend_2(indent_table.newline_indent(parent_depth), b"}")?;
                     }
-                    out.push_byte(b'}')?;
                 } else {
-                    out.push_byte(b'{')?;
                     let child_depth = stack.len() + 1;
-                    emit_sorted_inline_comments(out, open_comments, minify)?;
                     let first = &entries[0];
-                    emit_sorted_standalone_comments(
-                        out,
-                        &first.leading_comments,
-                        indent_table,
-                        child_depth,
-                        false,
-                        minify,
-                    )?;
-                    if !minify {
-                        out.push_byte(b'\n')?;
-                        out.push_indent(indent_table, child_depth)?;
-                    }
-                    out.extend_slice(first.raw_key)?;
-                    out.push_byte(b':')?;
-                    if !minify {
-                        out.push_byte(b' ')?;
+                    if open_comments.is_empty() && first.leading_comments.is_empty() {
+                        out.push_byte(b'{')?;
+                        out.extend_3(
+                            indent_table.newline_indent(child_depth),
+                            first.raw_key,
+                            colon_sep,
+                        )?;
+                    } else {
+                        out.push_byte(b'{')?;
+                        emit_sorted_inline_comments(
+                            out,
+                            span_slice(arena, *open_comments),
+                            minify,
+                        )?;
+                        emit_sorted_standalone_comments(
+                            out,
+                            span_slice(arena, first.leading_comments),
+                            indent_table,
+                            child_depth,
+                            false,
+                            minify,
+                        )?;
+                        out.extend_3(
+                            indent_table.newline_indent(child_depth),
+                            first.raw_key,
+                            colon_sep,
+                        )?;
                     }
                     stack.push(EmitFrame::Object {
                         entries,
-                        inner_trailing: inner_trailing_comments,
+                        inner_trailing: *inner_trailing_comments,
                         index: 0,
                     });
                     current = &first.value;
@@ -3133,39 +3785,50 @@ fn emit_sorted_value_iterative<'b, 'a, S: OutputSink>(
                     *index += 1;
                     if *index < items.len() {
                         let next_item = &items[*index];
-                        out.push_byte(b',')?;
-                        emit_sorted_inline_comments(out, &prev_item.trailing_comments, minify)?;
-                        emit_sorted_standalone_comments(
-                            out,
-                            &next_item.leading_comments,
-                            indent_table,
-                            depth,
-                            true,
-                            minify,
-                        )?;
-                        if !minify {
-                            out.push_byte(b'\n')?;
-                            out.push_indent(indent_table, depth)?;
+                        if prev_item.trailing_comments.is_empty()
+                            && next_item.leading_comments.is_empty()
+                        {
+                            out.extend_slice(indent_table.comma_newline_indent(depth))?;
+                        } else {
+                            out.push_byte(b',')?;
+                            emit_sorted_inline_comments(
+                                out,
+                                span_slice(arena, prev_item.trailing_comments),
+                                minify,
+                            )?;
+                            emit_sorted_standalone_comments(
+                                out,
+                                span_slice(arena, next_item.leading_comments),
+                                indent_table,
+                                depth,
+                                true,
+                                minify,
+                            )?;
+                            if !minify {
+                                out.extend_slice(indent_table.newline_indent(depth))?;
+                            }
                         }
                         current = &next_item.value;
                         continue 'descend;
                     } else {
                         let trailing_in_arr = *inner_trailing;
-                        emit_sorted_inline_comments(out, &prev_item.trailing_comments, minify)?;
-                        emit_sorted_standalone_comments(
-                            out,
-                            trailing_in_arr,
-                            indent_table,
-                            depth,
-                            true,
-                            minify,
-                        )?;
-                        stack.pop();
-                        if !minify {
-                            out.push_byte(b'\n')?;
-                            out.push_indent(indent_table, stack.len())?;
+                        if !prev_item.trailing_comments.is_empty() || !trailing_in_arr.is_empty() {
+                            emit_sorted_inline_comments(
+                                out,
+                                span_slice(arena, prev_item.trailing_comments),
+                                minify,
+                            )?;
+                            emit_sorted_standalone_comments(
+                                out,
+                                span_slice(arena, trailing_in_arr),
+                                indent_table,
+                                depth,
+                                true,
+                                minify,
+                            )?;
                         }
-                        out.push_byte(b']')?;
+                        stack.pop();
+                        out.extend_2(indent_table.newline_indent(stack.len()), b"]")?;
                     }
                 }
                 EmitFrame::Object {
@@ -3177,44 +3840,56 @@ fn emit_sorted_value_iterative<'b, 'a, S: OutputSink>(
                     *index += 1;
                     if *index < entries.len() {
                         let next_entry = &entries[*index];
-                        out.push_byte(b',')?;
-                        emit_sorted_inline_comments(out, &prev_entry.trailing_comments, minify)?;
-                        emit_sorted_standalone_comments(
-                            out,
-                            &next_entry.leading_comments,
-                            indent_table,
-                            depth,
-                            true,
-                            minify,
-                        )?;
-                        if !minify {
-                            out.push_byte(b'\n')?;
-                            out.push_indent(indent_table, depth)?;
-                        }
-                        out.extend_slice(next_entry.raw_key)?;
-                        out.push_byte(b':')?;
-                        if !minify {
-                            out.push_byte(b' ')?;
+                        if prev_entry.trailing_comments.is_empty()
+                            && next_entry.leading_comments.is_empty()
+                        {
+                            out.extend_3(
+                                indent_table.comma_newline_indent(depth),
+                                next_entry.raw_key,
+                                colon_sep,
+                            )?;
+                        } else {
+                            out.push_byte(b',')?;
+                            emit_sorted_inline_comments(
+                                out,
+                                span_slice(arena, prev_entry.trailing_comments),
+                                minify,
+                            )?;
+                            emit_sorted_standalone_comments(
+                                out,
+                                span_slice(arena, next_entry.leading_comments),
+                                indent_table,
+                                depth,
+                                true,
+                                minify,
+                            )?;
+                            out.extend_3(
+                                indent_table.newline_indent(depth),
+                                next_entry.raw_key,
+                                colon_sep,
+                            )?;
                         }
                         current = &next_entry.value;
                         continue 'descend;
                     } else {
                         let trailing_in_obj = *inner_trailing;
-                        emit_sorted_inline_comments(out, &prev_entry.trailing_comments, minify)?;
-                        emit_sorted_standalone_comments(
-                            out,
-                            trailing_in_obj,
-                            indent_table,
-                            depth,
-                            true,
-                            minify,
-                        )?;
-                        stack.pop();
-                        if !minify {
-                            out.push_byte(b'\n')?;
-                            out.push_indent(indent_table, stack.len())?;
+                        if !prev_entry.trailing_comments.is_empty() || !trailing_in_obj.is_empty() {
+                            emit_sorted_inline_comments(
+                                out,
+                                span_slice(arena, prev_entry.trailing_comments),
+                                minify,
+                            )?;
+                            emit_sorted_standalone_comments(
+                                out,
+                                span_slice(arena, trailing_in_obj),
+                                indent_table,
+                                depth,
+                                true,
+                                minify,
+                            )?;
                         }
-                        out.push_byte(b'}')?;
+                        stack.pop();
+                        out.extend_2(indent_table.newline_indent(stack.len()), b"}")?;
                     }
                 }
             }
@@ -3226,22 +3901,21 @@ fn emit_sorted_value_iterative<'b, 'a, S: OutputSink>(
     Ok(())
 }
 
-/// Decodes a validated `KeyToken` into a `Cow<str>` for lexicographical sorting and duplicate key
-/// detection without rescanning for backslashes when `!key.has_escapes` (PERF-04).
+/// Decodes a validated `KeyToken` into `Cow<[u8]>` without rescanning UTF-8 or backslashes
+/// when `!key.has_escapes` (`OPT-1` / PERF-04).
 #[inline(always)]
-fn decode_json_key_token(key: KeyToken<'_>) -> Cow<'_, str> {
+fn decode_json_key_token(key: KeyToken<'_>) -> Cow<'_, [u8]> {
     let inner = &key.slice[1..key.slice.len() - 1];
     if !key.has_escapes {
-        if let Ok(s) = std::str::from_utf8(inner) {
-            return Cow::Borrowed(s);
-        }
+        return Cow::Borrowed(inner);
     }
-    decode_escaped_json_key(inner)
+    Cow::Owned(decode_escaped_json_key_bytes(inner))
 }
 
 #[cold]
-fn decode_escaped_json_key(inner: &[u8]) -> Cow<'_, str> {
-    let mut out = String::with_capacity(inner.len());
+fn decode_escaped_json_key_bytes(inner: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(inner.len());
+    let mut utf8_buf = [0u8; 4];
     let mut i = 0;
     while i < inner.len() {
         let run_start = i;
@@ -3249,69 +3923,76 @@ fn decode_escaped_json_key(inner: &[u8]) -> Cow<'_, str> {
             i += 1;
         }
         if i > run_start {
-            if let Ok(s) = std::str::from_utf8(&inner[run_start..i]) {
-                out.push_str(s);
-            }
+            out.extend_from_slice(&inner[run_start..i]);
         }
         if i >= inner.len() {
             break;
         }
         // inner[i] == b'\\'
         i += 1;
+        if i >= inner.len() {
+            break;
+        }
         match inner[i] {
             b'"' => {
-                out.push('"');
+                out.push(b'"');
                 i += 1;
             }
             b'\\' => {
-                out.push('\\');
+                out.push(b'\\');
                 i += 1;
             }
             b'/' => {
-                out.push('/');
+                out.push(b'/');
                 i += 1;
             }
             b'b' => {
-                out.push('\u{0008}');
+                out.push(0x08);
                 i += 1;
             }
             b'f' => {
-                out.push('\u{000C}');
+                out.push(0x0C);
                 i += 1;
             }
             b'n' => {
-                out.push('\n');
+                out.push(b'\n');
                 i += 1;
             }
             b'r' => {
-                out.push('\r');
+                out.push(b'\r');
                 i += 1;
             }
             b't' => {
-                out.push('\t');
+                out.push(b'\t');
                 i += 1;
             }
             b'u' => {
                 i += 1;
+                if i + 4 > inner.len() {
+                    break;
+                }
                 let code = parse_hex4_unchecked(&inner[i..i + 4]);
                 i += 4;
                 if (0xD800..=0xDBFF).contains(&code) {
+                    if i + 6 > inner.len() {
+                        break;
+                    }
                     i += 2; // skip `\u`
                     let low = parse_hex4_unchecked(&inner[i..i + 4]);
                     i += 4;
                     let combined =
                         0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
                     if let Some(ch) = char::from_u32(combined) {
-                        out.push(ch);
+                        out.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
                     }
                 } else if let Some(ch) = char::from_u32(code as u32) {
-                    out.push(ch);
+                    out.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
                 }
             }
             _ => i += 1,
         }
     }
-    Cow::Owned(out)
+    out
 }
 
 #[inline]
@@ -3329,9 +4010,9 @@ fn parse_hex4_unchecked(bytes: &[u8]) -> u16 {
     val
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn is_ident_continue(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'+' || b == b'-'
+    IDENT_CONTINUE[b as usize]
 }
 
 /// Validates the next UTF-8 character at the start of `bytes` per RFC 3629.
@@ -3471,7 +4152,7 @@ fn collect_multi_diagnostics_inner(
                     return;
                 };
                 let mut key_set = free_sets.pop().unwrap_or_else(KeySet::new);
-                let (_, added) = key_set.insert(decode_key_token_safe(first_key));
+                let (_, added) = key_set.insert_token(first_key);
                 allocated_key_bytes = allocated_key_bytes.saturating_add(added);
                 if allocated_key_bytes > max_key_bytes {
                     if diags.len() < max_errors {
@@ -3572,7 +4253,7 @@ fn collect_multi_diagnostics_inner(
                             return;
                         };
                         if let Some(StreamFrame::Object(key_set)) = stack.last_mut() {
-                            let (inserted, added) = key_set.insert(decode_key_token_safe(next_key));
+                            let (inserted, added) = key_set.insert_token(next_key);
                             if !inserted {
                                 diags.push(scanner.err(
                                     "Duplicate object key is not allowed in JSON object",
@@ -3683,18 +4364,6 @@ fn collect_multi_diagnostics_inner(
     }
 }
 
-#[inline]
-fn decode_key_token_safe(key: KeyToken<'_>) -> Cow<'_, str> {
-    if !key.has_escapes {
-        let inner = &key.slice[1..key.slice.len() - 1];
-        if let Ok(s) = std::str::from_utf8(inner) {
-            return Cow::Borrowed(s);
-        }
-        return Cow::Owned(String::from_utf8_lossy(inner).into_owned());
-    }
-    decode_json_key_token(key)
-}
-
 impl<'a> Scanner<'a> {
     fn scan_trivia_recovering(
         &mut self,
@@ -3702,14 +4371,11 @@ impl<'a> Scanner<'a> {
         max_errors: usize,
     ) -> Result<(), ()> {
         while self.pos < self.input.len() {
-            self.pos += skip_ascii_spaces(&self.input[self.pos..]);
+            self.pos += skip_rfc8259_whitespace(&self.input[self.pos..]);
             if self.pos >= self.input.len() {
                 break;
             }
             match self.input[self.pos] {
-                b' ' | b'\t' | b'\r' | b'\n' => {
-                    self.pos += 1;
-                }
                 b'/' => {
                     let comment_pos = self.pos;
                     let next = self.input.get(self.pos + 1).copied();
@@ -3807,13 +4473,11 @@ impl<'a> Scanner<'a> {
             }
             return Err(());
         }
-        let colon_pos = self.pos;
         self.pos += 1;
         self.scan_trivia_recovering(diags, max_errors)?;
         Ok(KeyToken {
             slice,
             key_pos,
-            colon_pos,
             has_escapes,
         })
     }
@@ -4389,16 +5053,16 @@ mod tests {
         let err = lint_json_with_limit(obj.as_bytes(), 1024).unwrap_err();
         assert!(err.message.contains("exceeds maximum allowed buffer size"));
 
-        // Verify KeySet::clear downgrades oversized HashSet (> 64 capacity) back to KeySetStorage::Small
+        // Verify KeySet::clear downgrades oversized HashSet (> 64 capacity) back to KeySetStorage::SmallBorrowed
         let mut ks = KeySet::new();
         for i in 0..100 {
-            ks.insert(Cow::Owned(format!("key_{}", i)));
+            ks.insert_cow(Cow::Owned(format!("key_{}", i).into_bytes()));
         }
         assert!(matches!(ks.storage, KeySetStorage::Large(_)));
         let freed = ks.clear();
         assert!(freed > 0);
         assert_eq!(ks.allocated_bytes, 0);
-        assert!(matches!(ks.storage, KeySetStorage::Small(_)));
+        assert!(matches!(ks.storage, KeySetStorage::SmallBorrowed(_)));
     }
 
     #[test]
@@ -4637,13 +5301,14 @@ mod tests {
             arr.push_str(",0");
         }
         arr.push(']');
-        // 20 elements * size_of::<SortedArrayItem>() (128 bytes) + root SortedValue (80 bytes) = 2640 bytes > 2048
+        // Without SortedArrayItem overhead: 21 * size_of::<SortedValue>() (48B) = 1008 bytes <= 1152.
+        // With SortedArrayItem overhead: 20 * size_of::<SortedArrayItem>() (64B) + 48B = 1328 bytes > 1152.
         let sort_opts = FormatOptions {
             minify: true,
             sort_keys: true,
             ..FormatOptions::default()
         };
-        let err = format_json_with_limit(arr.as_bytes(), &sort_opts, 2048).unwrap_err();
+        let err = format_json_with_limit(arr.as_bytes(), &sort_opts, 1152).unwrap_err();
         assert!(err.message.contains("exceeds maximum allowed buffer size"));
     }
 
@@ -4674,25 +5339,26 @@ mod tests {
     #[test]
     fn test_tvek_20_tiered_keyset_upgrades_to_siphash_above_64_keys() {
         let mut set = KeySet::new();
-        for i in 0..64 {
-            let (ok, _) = set.insert(Cow::Owned(format!("k_{}", i)));
+        let keys: Vec<Vec<u8>> = (0..65).map(|i| format!("k_{}", i).into_bytes()).collect();
+        for k in &keys[..64] {
+            let (ok, _) = set.insert_borrowed(k.as_slice());
             assert!(ok);
         }
-        assert!(matches!(set.storage, KeySetStorage::Medium(_)));
+        assert!(matches!(set.storage, KeySetStorage::MediumBorrowed(_)));
 
-        // Duplicate within Medium tier must be rejected without upgrading
-        let (dup_ok, _) = set.insert(Cow::Borrowed("k_10"));
+        // Duplicate within MediumBorrowed tier must be rejected without upgrading
+        let (dup_ok, _) = set.insert_borrowed(b"k_10");
         assert!(!dup_ok);
-        assert!(matches!(set.storage, KeySetStorage::Medium(_)));
+        assert!(matches!(set.storage, KeySetStorage::MediumBorrowed(_)));
 
         // 65th unique key must upgrade to Large (RandomState SipHash-1-3)
-        let (ok_65, _) = set.insert(Cow::Borrowed("k_64"));
+        let (ok_65, _) = set.insert_borrowed(keys[64].as_slice());
         assert!(ok_65);
         assert!(matches!(set.storage, KeySetStorage::Large(_)));
 
-        // Clearing a Large KeySet downgrades back to Small to free memory immediately
+        // Clearing a Large KeySet downgrades back to SmallBorrowed to free memory immediately
         set.clear();
-        assert!(matches!(set.storage, KeySetStorage::Small(_)));
+        assert!(matches!(set.storage, KeySetStorage::SmallBorrowed(_)));
     }
 
     #[test]
@@ -5447,5 +6113,169 @@ mod tests {
                 .unwrap(),
             struct_stream
         );
+    }
+
+    #[test]
+    fn test_opt_3_first_plain_ascii_string_stop_swar_exhaustive() {
+        let is_valid = |b: u8| (0x20..=0x7F).contains(&b) && b != b'"' && b != b'\\';
+        for lane in 0..8usize {
+            for b in 0..=255u8 {
+                for tail_fill in [b'a', 0x00u8, b'"', b'\\', 0xFFu8] {
+                    let mut chunk = [b'x'; 8];
+                    chunk[lane] = b;
+                    for item in chunk.iter_mut().skip(lane + 1) {
+                        *item = tail_fill;
+                    }
+                    let expected = chunk.iter().position(|&c| !is_valid(c)).unwrap_or(8);
+                    assert_eq!(
+                        first_plain_ascii_string_stop_swar(chunk),
+                        expected,
+                        "Mismatch at lane={}, byte=0x{:02x}, tail=0x{:02x}",
+                        lane,
+                        b,
+                        tail_fill
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_swar_plain_ascii_chunk_helpers_exhaustive() {
+        let is_str = |b: u8| (0x20..=0x7F).contains(&b) && b != b'"' && b != b'\\';
+        let is_line_cmt = |b: u8| (0x20..=0x7F).contains(&b);
+        let is_block_cmt = |b: u8| (0x20..=0x7F).contains(&b) && b != b'*';
+
+        let fills = [
+            b'a', b' ', 0x1Fu8, b'"', b'#', b'*', b'+', b'\\', b']', 0x7Fu8, 0x80u8, 0xAAu8, 0xFFu8,
+        ];
+        for lane in 0..8usize {
+            for b in 0..=255u8 {
+                for &fill in &fills {
+                    let mut bytes = [fill; 8];
+                    bytes[lane] = b;
+                    let word = u64::from_ne_bytes(bytes);
+
+                    assert_eq!(
+                        is_plain_ascii_string_chunk(word),
+                        bytes.iter().all(|&c| is_str(c)),
+                        "string chunk mismatch lane={lane}, b=0x{b:02x}, fill=0x{fill:02x}"
+                    );
+                    assert_eq!(
+                        is_plain_ascii_line_comment_chunk(word),
+                        bytes.iter().all(|&c| is_line_cmt(c)),
+                        "line comment chunk mismatch lane={lane}, b=0x{b:02x}, fill=0x{fill:02x}"
+                    );
+                    assert_eq!(
+                        is_plain_ascii_block_comment_chunk(word),
+                        bytes.iter().all(|&c| is_block_cmt(c)),
+                        "block comment chunk mismatch lane={lane}, b=0x{b:02x}, fill=0x{fill:02x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_opt_1_2_6_7_microarchitectural_invariants() {
+        // 1. OPT-1: Literal UTF-8 vs \uXXXX and surrogate-pair escape-equivalent duplicate keys
+        //    across SmallCow, MediumCow, and Large tiers, plus --sort-keys.
+        let dup_accent = "{\"café\": 1, \"caf\\u00e9\": 2}";
+        assert!(lint_json(dup_accent.as_bytes()).is_err());
+        assert!(fmt_default(dup_accent).is_err());
+        let sort_opts = FormatOptions {
+            sort_keys: true,
+            ..FormatOptions::default()
+        };
+        assert!(format_json(dup_accent.as_bytes(), &sort_opts).is_err());
+
+        let dup_emoji = "{\"😀\": 1, \"\\uD83D\\uDE00\": 2}";
+        assert!(lint_json(dup_emoji.as_bytes()).is_err());
+        assert!(format_json(dup_emoji.as_bytes(), &sort_opts).is_err());
+
+        // Verify exact byte accounting across borrowed->Cow->Large promotions
+        let mut ks = KeySet::new();
+        let keys: Vec<Vec<u8>> = (0..70)
+            .map(|i| format!("key_{:02}", i).into_bytes())
+            .collect();
+        let mut total_added = 0usize;
+        for k in &keys[..5] {
+            let (ok, added) = ks.insert_borrowed(k.as_slice());
+            assert!(ok);
+            total_added += added;
+        }
+        assert!(matches!(ks.storage, KeySetStorage::SmallBorrowed(_)));
+        let (ok_esc, added_esc) = ks.insert_cow(Cow::Owned(b"esc_key".to_vec()));
+        assert!(ok_esc);
+        total_added += added_esc;
+        assert!(matches!(ks.storage, KeySetStorage::SmallCow(_)));
+        for k in &keys[5..68] {
+            let (ok, added) = ks.insert_borrowed(k.as_slice());
+            assert!(ok);
+            total_added += added;
+        }
+        assert!(matches!(ks.storage, KeySetStorage::Large(_)));
+        let freed = ks.clear();
+        assert_eq!(freed, total_added);
+        assert_eq!(ks.allocated_bytes, 0);
+
+        // 2. OPT-2: skip_rfc8259_whitespace across mixed whitespace runs at all alignments 0..80
+        let pattern = b" \t\r\n  \t\n";
+        for len in 0..80usize {
+            let mut buf = Vec::with_capacity(len + 4);
+            for i in 0..len {
+                buf.push(pattern[i % pattern.len()]);
+            }
+            buf.extend_from_slice(b"{\"a\":1}");
+            assert_eq!(skip_rfc8259_whitespace(&buf), len);
+        }
+
+        // 3. OPT-6: Scalar array overflowing budget after >= 1 items followed by comments,
+        //    nested objects, trailing comma, or invalid token.
+        let overflow_with_comment =
+            "{\n  \"arr\": [10000001, 10000002, 10000003, 10000004, 10000005, 10000006, 10000007, /* c */ 10000008]\n}";
+        let out_c = fmt_default(overflow_with_comment).unwrap();
+        assert!(out_c.contains("10000007, /* c */\n    10000008"));
+        assert_eq!(fmt_default(&out_c).unwrap(), out_c);
+
+        let overflow_bad = "[1, 2, truX]";
+        let err_bad = fmt_default(overflow_bad).unwrap_err();
+        assert_eq!(err_bad.offset, 7);
+
+        let overflow_trail = "[1, 2, ]";
+        let err_trail = fmt_default(overflow_trail).unwrap_err();
+        assert_eq!(err_trail.offset, 5);
+
+        // 4. OPT-7: Pre-sorted vs reverse-sorted --sort-keys parity & earliest duplicate key_pos
+        let presorted = "{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3\n}\n";
+        assert_eq!(
+            String::from_utf8(format_json(presorted.as_bytes(), &sort_opts).unwrap()).unwrap(),
+            presorted
+        );
+        let dup_unsorted = "{\"z\": 1, \"a\": 2, \"z\": 3, \"a\": 4}";
+        let err_dup = format_json(dup_unsorted.as_bytes(), &sort_opts).unwrap_err();
+        assert_eq!(err_dup.offset, 17); // earliest duplicate is second "z" at byte 17
+    }
+
+    #[test]
+    fn test_max_indent_clamp_and_overflow_safety() {
+        for sort_keys in [false, true] {
+            let max_usize_opts = FormatOptions {
+                indent: usize::MAX,
+                sort_keys,
+                ..FormatOptions::default()
+            };
+            let out = format_json_with_limit(b"{\"a\": 1}", &max_usize_opts, 1024).unwrap();
+            let expected = format!("{{\n{}\"a\": 1\n}}\n", " ".repeat(MAX_INDENT));
+            assert_eq!(out, expected.as_bytes());
+
+            let huge_opts = FormatOptions {
+                indent: 2_000_000,
+                sort_keys,
+                ..FormatOptions::default()
+            };
+            let err = format_json_with_limit(b"{\"a\": 1}", &huge_opts, 16).unwrap_err();
+            assert!(err.message.contains("exceeds maximum allowed buffer size"));
+        }
     }
 }

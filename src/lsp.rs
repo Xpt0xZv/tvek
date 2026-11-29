@@ -3,9 +3,9 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 
 use crate::error::sanitize_for_terminal;
 use crate::lexer::{
-    format_json_with_limit, is_ident_continue, lint_json_multi_with_options, skip_ascii_spaces,
-    skip_plain_ascii_string_bytes, FormatOptions, DEFAULT_LINE_WIDTH, DEFAULT_MAX_INPUT_BYTES,
-    DEFAULT_MAX_OUTPUT_BYTES, MAX_LINE_WIDTH, MAX_LINT_DIAGNOSTICS,
+    format_json_with_limit, is_ident_continue, lint_json_multi_with_options,
+    skip_plain_ascii_string_bytes, skip_rfc8259_whitespace, FormatOptions, DEFAULT_LINE_WIDTH,
+    DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_OUTPUT_BYTES, MAX_LINE_WIDTH, MAX_LINT_DIAGNOSTICS,
 };
 
 const MAX_HEADER_LINE_BYTES: usize = 4096;
@@ -267,18 +267,20 @@ pub fn run_server_loop<R: BufRead, W: Write>(
                             write_lsp_frame(writer, &resp)?;
                         } else if let Ok(formatted_str) = String::from_utf8(formatted_bytes) {
                             let (end_line, end_char) = end_position_utf16(doc_text);
-                            let mut escaped_new_text =
-                                String::with_capacity(formatted_str.len() + 16);
-                            escape_json_string(&formatted_str, &mut escaped_new_text);
-                            let resp = format!(
-                                concat!(
-                                    r#"{{"jsonrpc":"2.0","id":{},"result":[{{"#,
-                                    r#""range":{{"start":{{"line":0,"character":0}},"end":{{"line":{},"character":{}}}}},"#,
-                                    r#""newText":"{}""#,
-                                    r#"}}]}}"#
-                                ),
-                                id_str, end_line, end_char, escaped_new_text
+                            let mut resp =
+                                String::with_capacity(formatted_str.len().saturating_add(160));
+                            resp.push_str(r#"{"jsonrpc":"2.0","id":"#);
+                            resp.push_str(&id_str);
+                            resp.push_str(
+                                r#","result":[{"range":{"start":{"line":0,"character":0},"end":{"line":"#,
                             );
+                            resp.push_str(&end_line.to_string());
+                            resp.push_str(r#","character":"#);
+                            resp.push_str(&end_char.to_string());
+                            resp.push_str(r#"}},"newText":""#);
+                            escape_json_string(&formatted_str, &mut resp);
+                            drop(formatted_str);
+                            resp.push_str(r#""}]}"#);
                             write_lsp_frame(writer, &resp)?;
                         } else {
                             let resp =
@@ -582,12 +584,28 @@ pub fn apply_incremental_change(
                 return false;
             };
 
-            let Some(start_byte) = utf16_position_to_byte_offset(doc, start_line, start_char)
+            if end_line < start_line || (end_line == start_line && end_char < start_char) {
+                return false;
+            }
+
+            let Some((start_byte, start_line_start)) =
+                utf16_position_to_byte_offset_from(doc, 0, 0, start_line, start_char)
             else {
                 return false;
             };
-            let Some(end_byte) = utf16_position_to_byte_offset(doc, end_line, end_char) else {
-                return false;
+            let end_byte = if start_line == end_line && start_char == end_char {
+                start_byte
+            } else {
+                let Some((resolved_end, _)) = utf16_position_to_byte_offset_from(
+                    doc,
+                    start_line_start,
+                    start_line,
+                    end_line,
+                    end_char,
+                ) else {
+                    return false;
+                };
+                resolved_end
             };
             if start_byte > end_byte || end_byte > doc.len() {
                 return false;
@@ -814,6 +832,8 @@ fn build_publish_diagnostics_notification_multi(
     out.push_str(&escaped_uri);
     out.push_str(r#"","diagnostics":["#);
 
+    use std::fmt::Write as _;
+
     let mut escaped_msg = String::new();
     for (idx, (line, start_char, end_char, message)) in diags.iter().enumerate() {
         if idx > 0 {
@@ -821,13 +841,14 @@ fn build_publish_diagnostics_notification_multi(
         }
         escaped_msg.clear();
         escape_json_string(message, &mut escaped_msg);
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             concat!(
                 r#"{{"range":{{"start":{{"line":{},"character":{}}},"end":{{"line":{},"character":{}}}}},"#,
                 r#""severity":1,"source":"tvek","message":"{}"}}"#
             ),
             line, start_char, line, end_char, escaped_msg
-        ));
+        );
     }
 
     out.push_str("]}}");
@@ -843,6 +864,15 @@ struct Utf16PositionCursor<'a> {
     cur_line_start: usize,
     cur_col_offset: usize,
     cur_utf16_col: usize,
+}
+
+/// Carry-free 8-byte SWAR equality mask for `\n` (`0x0A`): sets bit 7 (`0x80`) in each byte
+/// lane iff that byte equals `b'\n'`, with zero cross-lane borrow/carry propagation.
+#[inline(always)]
+fn swar_newline_mask(chunk: u64) -> u64 {
+    let x = chunk ^ 0x0A0A_0A0A_0A0A_0A0A;
+    let lo = (x & 0x7F7F_7F7F_7F7F_7F7F).wrapping_add(0x7F7F_7F7F_7F7F_7F7F);
+    !(lo | x | 0x7F7F_7F7F_7F7F_7F7F)
 }
 
 impl<'a> Utf16PositionCursor<'a> {
@@ -870,8 +900,7 @@ impl<'a> Utf16PositionCursor<'a> {
         let mut i = 0usize;
         while i + 8 <= slice.len() {
             let chunk = u64::from_ne_bytes(slice[i..i + 8].try_into().unwrap());
-            let x = chunk ^ 0x0A0A_0A0A_0A0A_0A0A;
-            let mask = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+            let mask = swar_newline_mask(chunk);
             if mask != 0 {
                 newlines_in_slice += mask.count_ones() as usize;
             }
@@ -939,17 +968,32 @@ pub fn utf16_position_to_byte_offset(
     target_line: usize,
     target_utf16_col: usize,
 ) -> Option<usize> {
+    utf16_position_to_byte_offset_from(text, 0, 0, target_line, target_utf16_col)
+        .map(|(off, _)| off)
+}
+
+/// Resolves `(target_line, target_utf16_col)` starting from `(base_line_start, base_line)`
+/// and returns `(resolved_byte_offset, target_line_start_byte)` (`OPT-8`).
+fn utf16_position_to_byte_offset_from(
+    text: &str,
+    base_line_start: usize,
+    base_line: usize,
+    target_line: usize,
+    target_utf16_col: usize,
+) -> Option<(usize, usize)> {
+    if target_line < base_line || base_line_start > text.len() {
+        return None;
+    }
     let bytes = text.as_bytes();
-    let line_start = if target_line == 0 {
-        0
+    let line_start = if target_line == base_line {
+        base_line_start
     } else {
-        let mut rem_lines = target_line;
-        let mut i = 0usize;
+        let mut rem_lines = target_line - base_line;
+        let mut i = base_line_start;
         let mut found_start = None;
         while i + 8 <= bytes.len() {
             let chunk = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
-            let x = chunk ^ 0x0A0A_0A0A_0A0A_0A0A;
-            let mask = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+            let mask = swar_newline_mask(chunk);
             if mask != 0 {
                 let count = mask.count_ones() as usize;
                 if count < rem_lines {
@@ -966,6 +1010,8 @@ pub fn utf16_position_to_byte_offset(
                         }
                     }
                 }
+                i += 8;
+                debug_assert!(found_start.is_some());
                 break;
             }
             i += 8;
@@ -986,7 +1032,7 @@ pub fn utf16_position_to_byte_offset(
     };
 
     if target_utf16_col == 0 {
-        return Some(line_start);
+        return Some((line_start, line_start));
     }
 
     // Find the end of `target_line` (excluding trailing `\r\n` or `\n`)
@@ -994,9 +1040,7 @@ pub fn utf16_position_to_byte_offset(
     let mut rel_end = 0usize;
     while rel_end + 8 <= rem_bytes.len() {
         let chunk = u64::from_ne_bytes(rem_bytes[rel_end..rel_end + 8].try_into().unwrap());
-        let x = chunk ^ 0x0A0A_0A0A_0A0A_0A0A;
-        let mask = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
-        if mask != 0 {
+        if swar_newline_mask(chunk) != 0 {
             break;
         }
         rel_end += 8;
@@ -1012,13 +1056,16 @@ pub fn utf16_position_to_byte_offset(
 
     let line_slice = &text[line_start..line_end];
     if line_slice.is_ascii() {
-        return Some(line_start + target_utf16_col.min(line_slice.len()));
+        return Some((
+            line_start + target_utf16_col.min(line_slice.len()),
+            line_start,
+        ));
     }
 
     let mut utf16_accum = 0usize;
     for (byte_idx, ch) in line_slice.char_indices() {
         if utf16_accum == target_utf16_col {
-            return Some(line_start + byte_idx);
+            return Some((line_start + byte_idx, line_start));
         }
         if utf16_accum > target_utf16_col {
             return None; // target_utf16_col split a UTF-16 surrogate pair (TVEK-19)
@@ -1028,7 +1075,7 @@ pub fn utf16_position_to_byte_offset(
     if utf16_accum > target_utf16_col {
         return None;
     }
-    Some(line_end)
+    Some((line_end, line_start))
 }
 
 /// Computes the 0-indexed LSP `(line, utf16_character)` position at the end of `text`.
@@ -1321,16 +1368,7 @@ impl<'a> RpcParser<'a> {
 
     #[inline]
     fn skip_ws(&mut self) {
-        while self.pos < self.input.len() {
-            self.pos += skip_ascii_spaces(&self.input[self.pos..]);
-            if self.pos >= self.input.len() {
-                break;
-            }
-            match self.input[self.pos] {
-                b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
-                _ => break,
-            }
-        }
+        self.pos += skip_rfc8259_whitespace(&self.input[self.pos..]);
     }
 
     /// Iterative strict RFC 8259 JSON-RPC envelope parser bounded by `MAX_RPC_DEPTH` and
@@ -2505,5 +2543,35 @@ mod tests {
             .and_then(|r| r.as_array())
             .unwrap();
         assert!(tab_fmt_second.is_empty());
+    }
+
+    #[test]
+    fn test_swar_newline_mask_and_utf16_offset_carry_freedom() {
+        for lane in 0..8usize {
+            for b in 0..=255u8 {
+                for fill in [b'a', b'\n', 0x0Bu8, 0x8Au8, 0x8Bu8, 0x00u8, 0x7Fu8, 0xFFu8] {
+                    let mut bytes = [fill; 8];
+                    bytes[lane] = b;
+                    let expected = bytes.iter().filter(|&&c| c == b'\n').count() as u32;
+                    let mask = swar_newline_mask(u64::from_ne_bytes(bytes));
+                    assert_eq!(mask & !0x8080_8080_8080_8080, 0);
+                    assert_eq!(mask.count_ones(), expected);
+                }
+            }
+        }
+
+        // Multi-line roundtrip with 0x0B bytes immediately following '\n' across alignments
+        for pad in 0..=8usize {
+            let doc = format!(
+                "{}\n\x0b\x0b\x0b\x0b\x0b\x0b\n\"ok\": 1\n\"end\": 2",
+                " ".repeat(pad)
+            );
+            let line2_off = doc.find("\"ok\"").unwrap();
+            let line3_off = doc.find("\"end\"").unwrap();
+            assert_eq!(offset_to_utf16_position(&doc, line2_off), (2, 0));
+            assert_eq!(offset_to_utf16_position(&doc, line3_off), (3, 0));
+            assert_eq!(utf16_position_to_byte_offset(&doc, 2, 0), Some(line2_off));
+            assert_eq!(utf16_position_to_byte_offset(&doc, 3, 0), Some(line3_off));
+        }
     }
 }
