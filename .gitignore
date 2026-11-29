@@ -14,6 +14,8 @@ __pycache__/
 /.idea/
 /.vscode/
 /AGENTS.md
+/BENCHMARKS.md
+/benchmarks.md
 .DS_Store
 Thumbs.db
 .*.tvek_tmp_*

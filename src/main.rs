@@ -12,7 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tvek::error::sanitize_for_terminal;
 use tvek::lexer::{
     format_json_into_buf, lint_json_multi_with_options, lint_json_with_options, FormatOptions,
-    DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_OUTPUT_BYTES, MAX_LINE_WIDTH, MAX_LINT_DIAGNOSTICS,
+    DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_OUTPUT_BYTES, MAX_INDENT, MAX_LINE_WIDTH,
+    MAX_LINT_DIAGNOSTICS,
 };
 use tvek::lsp::{run_stdio_server, LspConfig};
 
@@ -339,8 +340,11 @@ fn parse_indent_value(val: &str) -> Result<usize, String> {
             val
         )
     })?;
-    if n > 64 {
-        return Err(format!("Indent value '{}' is too large (maximum is 64)", n));
+    if n > MAX_INDENT {
+        return Err(format!(
+            "Indent value '{}' is too large (maximum is {})",
+            n, MAX_INDENT
+        ));
     }
     Ok(n)
 }
@@ -799,7 +803,7 @@ fn process_buffer_with_output(
     has_lint_or_check_err: &AtomicBool,
     has_io_err: &AtomicBool,
 ) {
-    let safe_display = sanitize_for_terminal(display_name, false);
+    let safe_display = || sanitize_for_terminal(display_name, false);
     let max_output_bytes = compute_max_output_bytes(cfg.max_input_bytes);
 
     if cfg.lint {
@@ -814,7 +818,8 @@ fn process_buffer_with_output(
                     if let Err(e) = validate_writable_target(path) {
                         write_stderr_line(&format!(
                             "error: Failed to write '{}': {}",
-                            safe_display, e
+                            safe_display(),
+                            e
                         ));
                         has_io_err.store(true, Ordering::Relaxed);
                         return;
@@ -823,11 +828,12 @@ fn process_buffer_with_output(
                         if let Err(e) = write_file_atomically(path, formatted) {
                             write_stderr_line(&format!(
                                 "error: Failed to write '{}': {}",
-                                safe_display, e
+                                safe_display(),
+                                e
                             ));
                             has_io_err.store(true, Ordering::Relaxed);
                         } else if !cfg.quiet {
-                            write_stderr_line(&format!("Fixed {}", safe_display));
+                            write_stderr_line(&format!("Fixed {}", safe_display()));
                         }
                     }
                 }
@@ -842,7 +848,7 @@ fn process_buffer_with_output(
         );
         if !errs.is_empty() {
             for err in &errs {
-                write_stderr_line(&err.format_diagnostic(&safe_display, input));
+                write_stderr_line(&err.format_diagnostic(display_name, input));
             }
             has_lint_or_check_err.store(true, Ordering::Relaxed);
         }
@@ -850,7 +856,7 @@ fn process_buffer_with_output(
     }
 
     if let Err(err) = format_json_into_buf(input, &cfg.format_opts, max_output_bytes, formatted) {
-        write_stderr_line(&err.format_diagnostic(&safe_display, input));
+        write_stderr_line(&err.format_diagnostic(display_name, input));
         has_lint_or_check_err.store(true, Ordering::Relaxed);
         return;
     }
@@ -858,7 +864,7 @@ fn process_buffer_with_output(
     if cfg.check {
         if formatted.as_slice() != input {
             if !cfg.quiet {
-                write_stderr_line(&format!("Would reformat: {}", safe_display));
+                write_stderr_line(&format!("Would reformat: {}", safe_display()));
             }
             has_lint_or_check_err.store(true, Ordering::Relaxed);
         }
@@ -868,16 +874,24 @@ fn process_buffer_with_output(
     if cfg.write {
         if let Some(path) = file_path {
             if let Err(e) = validate_writable_target(path) {
-                write_stderr_line(&format!("error: Failed to write '{}': {}", safe_display, e));
+                write_stderr_line(&format!(
+                    "error: Failed to write '{}': {}",
+                    safe_display(),
+                    e
+                ));
                 has_io_err.store(true, Ordering::Relaxed);
                 return;
             }
             if formatted.as_slice() != input {
                 if let Err(e) = write_file_atomically(path, formatted) {
-                    write_stderr_line(&format!("error: Failed to write '{}': {}", safe_display, e));
+                    write_stderr_line(&format!(
+                        "error: Failed to write '{}': {}",
+                        safe_display(),
+                        e
+                    ));
                     has_io_err.store(true, Ordering::Relaxed);
                 } else if !cfg.quiet {
-                    write_stderr_line(&format!("Formatted {}", safe_display));
+                    write_stderr_line(&format!("Formatted {}", safe_display()));
                 }
             }
             return;
@@ -1205,11 +1219,10 @@ fn main() -> ExitCode {
                 );
             }
             InputTarget::Path(path) => {
-                let display = path.to_string_lossy();
-                let safe_target = sanitize_for_terminal(&display, false);
                 let meta = match fs::metadata(path) {
                     Ok(m) => m,
                     Err(e) => {
+                        let safe_target = sanitize_for_terminal(&path.to_string_lossy(), false);
                         write_stderr_line(&format!(
                             "error: Failed to access '{}': {}",
                             safe_target, e

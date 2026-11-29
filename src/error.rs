@@ -35,6 +35,12 @@ pub fn is_unsafe_terminal_char(ch: char, allow_tab: bool) -> bool {
 /// Sanitizes untrusted text before printing to stderr by replacing control characters
 /// and Unicode BiDi overrides with `\u{FFFD}` (``), preserving 1-to-1 character column width.
 pub fn sanitize_for_terminal(input: &str, allow_tab: bool) -> String {
+    if input
+        .bytes()
+        .all(|b| (0x20..=0x7E).contains(&b) || (allow_tab && b == b'\t'))
+    {
+        return input.to_owned();
+    }
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         if is_unsafe_terminal_char(ch, allow_tab) {
@@ -183,6 +189,15 @@ pub struct LineColCursor<'a> {
     cur_col: usize,
 }
 
+/// Carry-free 8-byte SWAR equality mask for `\n` (`0x0A`): sets bit 7 (`0x80`) in each byte
+/// lane iff that byte equals `b'\n'`, with zero cross-lane borrow/carry propagation.
+#[inline(always)]
+fn swar_newline_mask(chunk: u64) -> u64 {
+    let x = chunk ^ 0x0A0A_0A0A_0A0A_0A0A;
+    let lo = (x & 0x7F7F_7F7F_7F7F_7F7F).wrapping_add(0x7F7F_7F7F_7F7F_7F7F);
+    !(lo | x | 0x7F7F_7F7F_7F7F_7F7F)
+}
+
 impl<'a> LineColCursor<'a> {
     #[inline]
     pub fn new(input: &'a [u8]) -> Self {
@@ -223,8 +238,7 @@ impl<'a> LineColCursor<'a> {
             let mut i = 0usize;
             while i + 8 <= delta.len() {
                 let chunk = u64::from_ne_bytes(delta[i..i + 8].try_into().unwrap());
-                let x = chunk ^ 0x0A0A_0A0A_0A0A_0A0A;
-                let mask = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+                let mask = swar_newline_mask(chunk);
                 if mask != 0 {
                     nl_count += mask.count_ones() as usize;
                 }
@@ -558,5 +572,25 @@ mod tests {
             .position(|c| c == '^')
             .unwrap();
         assert_eq!(bang_char_pos, caret_char_pos);
+    }
+
+    #[test]
+    fn test_swar_newline_mask_and_cursor_carry_freedom() {
+        for lane in 0..8usize {
+            for b in 0..=255u8 {
+                for fill in [b'a', b'\n', 0x0Bu8, 0x8Au8, 0x8Bu8, 0x00u8, 0x7Fu8, 0xFFu8] {
+                    let mut bytes = [fill; 8];
+                    bytes[lane] = b;
+                    let expected = bytes.iter().filter(|&&c| c == b'\n').count() as u32;
+                    let mask = swar_newline_mask(u64::from_ne_bytes(bytes));
+                    assert_eq!(mask & !0x8080_8080_8080_8080, 0, "Non-MSB bits set in mask");
+                    assert_eq!(
+                        mask.count_ones(),
+                        expected,
+                        "Mismatch at lane={lane}, b=0x{b:02x}, fill=0x{fill:02x}"
+                    );
+                }
+            }
+        }
     }
 }
