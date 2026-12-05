@@ -242,16 +242,16 @@ fn replenish_edit_slack_if_low(
 #[inline]
 fn prepare_pooled_resp_buf(resp_buf: &mut Vec<u8>, needed: usize) {
     resp_buf.clear();
+    if needed > MAX_RETAINED_SCRATCH_CAPACITY / 2 && needed <= MAX_RETAINED_SCRATCH_CAPACITY {
+        if resp_buf.capacity() < MAX_RETAINED_SCRATCH_CAPACITY {
+            resp_buf.reserve_exact(MAX_RETAINED_SCRATCH_CAPACITY);
+        }
+        return;
+    }
     if resp_buf.capacity() >= needed {
         return;
     }
-    if needed <= MAX_RETAINED_SCRATCH_CAPACITY
-        && resp_buf.capacity().saturating_mul(2) > MAX_RETAINED_SCRATCH_CAPACITY
-    {
-        resp_buf.reserve_exact(MAX_RETAINED_SCRATCH_CAPACITY);
-    } else {
-        resp_buf.reserve(needed);
-    }
+    resp_buf.reserve(needed);
 }
 
 /// Core LSP message loop parameterized over `BufRead` and `Write` for deterministic unit testing.
@@ -3553,13 +3553,32 @@ mod tests {
             shrunk_doc.text.capacity()
         );
 
-        // Advisory F-fc5b5e88: warm 2.5 MiB `resp_buf` growing to 3.2 MiB stays `<= 4 MiB` without doubling to 5 MiB
-        let mut pooled_resp = Vec::with_capacity(2_600_000);
-        prepare_pooled_resp_buf(&mut pooled_resp, 3_200_000);
-        assert!(
-            (3_200_000..=MAX_RETAINED_SCRATCH_CAPACITY).contains(&pooled_resp.capacity()),
-            "Warm resp_buf growth to <= 4 MiB must not overshoot MAX_RETAINED_SCRATCH_CAPACITY (got {})",
-            pooled_resp.capacity()
-        );
+        // Advisory F-fc5b5e88 & F-b36f8b39: for `needed` in `(2 MiB, 4 MiB]`, `prepare_pooled_resp_buf`
+        // caps capacity right at `MAX_RETAINED_SCRATCH_CAPACITY` (`4 MiB`) across cold (`0`, `256 KiB`),
+        // `<= 2 MiB`, and `(2 MiB, 4 MiB)` initial capacities so >25% escape expansion (e.g. 2.4 MiB -> 3.4 MiB)
+        // never overflows `needed` into a ~6 MiB Vec doubling + 256 KiB shrink thrash cycle.
+        for init_cap in [
+            0usize,
+            SCRATCH_SHRINK_TARGET_CAPACITY,
+            1_500_000,
+            MAX_RETAINED_SCRATCH_CAPACITY / 2,
+            2_600_000,
+        ] {
+            for target_needed in [
+                (MAX_RETAINED_SCRATCH_CAPACITY / 2) + 1,
+                3_000_000,
+                MAX_RETAINED_SCRATCH_CAPACITY,
+            ] {
+                let mut pooled_resp = Vec::with_capacity(init_cap);
+                prepare_pooled_resp_buf(&mut pooled_resp, target_needed);
+                assert_eq!(
+                    pooled_resp.capacity(),
+                    MAX_RETAINED_SCRATCH_CAPACITY,
+                    "init_cap={} target_needed={} must reserve exact 4 MiB pool ceiling",
+                    init_cap,
+                    target_needed
+                );
+            }
+        }
     }
 }
