@@ -3,7 +3,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 
 use crate::error::sanitize_for_terminal;
 use crate::lexer::{
-    format_json_with_limit, is_ident_continue, lint_json_multi_with_options,
+    format_json_into_buf, is_ident_continue, lint_json_multi_with_options,
     skip_plain_ascii_string_bytes, skip_rfc8259_whitespace, FormatOptions, DEFAULT_LINE_WIDTH,
     DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_OUTPUT_BYTES, MAX_LINE_WIDTH, MAX_LINT_DIAGNOSTICS,
 };
@@ -14,6 +14,10 @@ const MAX_OPEN_DOCUMENTS: usize = 1024;
 const MAX_URI_BYTES: usize = 4096;
 const MAX_TOTAL_DOCUMENT_BYTES: usize = 256 * 1024 * 1024; // 256 MiB aggregate cap across open docs
 const MAX_FRAME_PREALLOC_BYTES: usize = 64 * 1024; // 64 KiB cap on initial frame buffer reservation
+const MAX_EDIT_SLACK_BYTES: usize = 64 * 1024; // 64 KiB cap on per-document edit slack
+const MAX_RETAINED_SCRATCH_CAPACITY: usize = 4 * 1024 * 1024; // 4 MiB RSS cap per pooled scratch buffer
+const SCRATCH_SHRINK_TARGET_CAPACITY: usize = 256 * 1024; // 256 KiB target after shrinking oversized scratch buffer
+const MAX_URI_SPARE_CAPACITY: usize = 64; // Max uncharged spare capacity retained on stored URI keys
 const MAX_RPC_DEPTH: usize = 32;
 const MAX_RPC_NODES: usize = 10_000;
 
@@ -63,371 +67,606 @@ pub fn run_stdio_server(config: LspConfig) -> u8 {
 
 struct OpenDocument {
     text: String,
-    has_diagnostics: bool,
+    had_diagnostics: bool,
+}
+
+struct LspScratch {
+    frame_buf: Vec<u8>,
+    fmt_buf: Vec<u8>,
+    resp_buf: Vec<u8>,
+    header_line_buf: Vec<u8>,
+}
+
+impl LspScratch {
+    fn new() -> Self {
+        Self {
+            frame_buf: Vec::new(),
+            fmt_buf: Vec::new(),
+            resp_buf: Vec::new(),
+            header_line_buf: Vec::with_capacity(128),
+        }
+    }
+
+    #[inline]
+    fn reset_after_turn(&mut self) {
+        shrink_pooled_buf(&mut self.frame_buf);
+        shrink_pooled_buf(&mut self.fmt_buf);
+        shrink_pooled_buf(&mut self.resp_buf);
+        self.header_line_buf.clear();
+        if self.header_line_buf.capacity() > MAX_HEADER_LINE_BYTES * 2 {
+            self.header_line_buf.shrink_to(128);
+        }
+    }
+}
+
+#[inline]
+fn shrink_pooled_buf(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > MAX_RETAINED_SCRATCH_CAPACITY {
+        buf.shrink_to(SCRATCH_SHRINK_TARGET_CAPACITY);
+    }
+}
+
+struct ServerState {
+    documents: HashMap<String, OpenDocument>,
+    total_open_bytes: usize,
+    rejected_dirty_uris: HashSet<String>,
+    rejected_dirty_uris_overflowed: bool,
+    initialized: bool,
+    shutdown_requested: bool,
+}
+
+impl ServerState {
+    fn new() -> Self {
+        Self {
+            documents: HashMap::new(),
+            total_open_bytes: 0,
+            rejected_dirty_uris: HashSet::new(),
+            rejected_dirty_uris_overflowed: false,
+            initialized: false,
+            shutdown_requested: false,
+        }
+    }
+
+    fn evict_document(&mut self, uri: &str) -> Option<OpenDocument> {
+        if let Some(old_doc) = self.documents.remove(uri) {
+            let removed_cost = uri.len().saturating_add(old_doc.text.len());
+            self.total_open_bytes = self.total_open_bytes.saturating_sub(removed_cost);
+            Some(old_doc)
+        } else {
+            None
+        }
+    }
+
+    fn mark_rejected_uri_dirty(&mut self, mut uri: String) {
+        if uri.len() > MAX_URI_BYTES {
+            return;
+        }
+        if self.rejected_dirty_uris.contains(uri.as_str()) {
+            return;
+        }
+        if self.rejected_dirty_uris.len() >= MAX_OPEN_DOCUMENTS {
+            if let Some(evicted) = self.rejected_dirty_uris.iter().next().cloned() {
+                self.rejected_dirty_uris.remove(&evicted);
+                self.rejected_dirty_uris_overflowed = true;
+            }
+        }
+        tighten_uri_capacity(&mut uri);
+        self.rejected_dirty_uris.insert(uri);
+    }
+
+    fn publish_diagnostics_slice<W: Write>(
+        &mut self,
+        writer: &mut W,
+        uri: &str,
+        diags: &[(usize, usize, usize, String)],
+        resp_buf: &mut Vec<u8>,
+    ) -> io::Result<bool> {
+        let has_diags = !diags.is_empty();
+        write_publish_diagnostics_notification(uri, diags, resp_buf);
+        write_lsp_frame_bytes(writer, resp_buf)?;
+
+        if let Some(doc) = self.documents.get_mut(uri) {
+            doc.had_diagnostics = has_diags;
+            self.rejected_dirty_uris.remove(uri);
+        } else if has_diags {
+            self.mark_rejected_uri_dirty(uri.to_owned());
+        } else {
+            self.rejected_dirty_uris.remove(uri);
+        }
+        Ok(has_diags)
+    }
+
+    fn publish_rejected_doc_diagnostic<W: Write>(
+        &mut self,
+        writer: &mut W,
+        uri: String,
+        resp_buf: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        let diag = [(
+            0,
+            0,
+            0,
+            "Document exceeds maximum allowed size or open document capacity".to_string(),
+        )];
+        write_publish_diagnostics_notification(&uri, &diag, resp_buf);
+        write_lsp_frame_bytes(writer, resp_buf)?;
+        self.mark_rejected_uri_dirty(uri);
+        Ok(())
+    }
+}
+
+#[inline]
+fn tighten_uri_capacity(uri: &mut String) {
+    if uri.capacity() > uri.len().saturating_add(MAX_URI_SPARE_CAPACITY) {
+        uri.shrink_to_fit();
+    }
+}
+
+#[inline]
+fn compute_edit_slack(text_len: usize, max_input_bytes: usize, aggregate_headroom: usize) -> usize {
+    (text_len / 16)
+        .min(MAX_EDIT_SLACK_BYTES)
+        .min(max_input_bytes.saturating_sub(text_len))
+        .min(aggregate_headroom)
+}
+
+#[inline]
+fn ensure_initial_edit_slack(text: &mut String, max_input_bytes: usize, aggregate_headroom: usize) {
+    let slack = compute_edit_slack(text.len(), max_input_bytes, aggregate_headroom);
+    let max_excess = slack.saturating_mul(2).max(256).min(aggregate_headroom);
+    let spare = text.capacity().saturating_sub(text.len());
+    if spare > max_excess {
+        text.shrink_to(text.len().saturating_add(slack));
+    } else if slack > 0 && spare < slack {
+        text.reserve_exact(slack);
+    }
+}
+
+#[inline]
+fn replenish_edit_slack_if_low(
+    text: &mut String,
+    max_input_bytes: usize,
+    aggregate_headroom: usize,
+) {
+    let slack = compute_edit_slack(text.len(), max_input_bytes, aggregate_headroom);
+    let max_excess = slack.saturating_mul(2).max(256).min(aggregate_headroom);
+    let spare = text.capacity().saturating_sub(text.len());
+    if spare > max_excess {
+        text.shrink_to(text.len().saturating_add(slack));
+    } else if slack > 0 && spare <= slack / 4 {
+        text.reserve_exact(slack);
+    }
+}
+
+#[inline]
+fn prepare_pooled_resp_buf(resp_buf: &mut Vec<u8>, needed: usize) {
+    resp_buf.clear();
+    if needed > MAX_RETAINED_SCRATCH_CAPACITY / 2 && needed <= MAX_RETAINED_SCRATCH_CAPACITY {
+        if resp_buf.capacity() < MAX_RETAINED_SCRATCH_CAPACITY {
+            resp_buf.reserve_exact(MAX_RETAINED_SCRATCH_CAPACITY);
+        }
+        return;
+    }
+    if resp_buf.capacity() >= needed {
+        return;
+    }
+    resp_buf.reserve(needed);
 }
 
 /// Core LSP message loop parameterized over `BufRead` and `Write` for deterministic unit testing.
 pub fn run_server_loop<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
+    config: LspConfig,
+) -> io::Result<u8> {
+    let mut state = ServerState::new();
+    let mut scratch = LspScratch::new();
+    run_server_loop_with_state(reader, writer, config, &mut state, &mut scratch)
+}
+
+fn run_server_loop_with_state<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
     mut config: LspConfig,
+    state: &mut ServerState,
+    scratch: &mut LspScratch,
 ) -> io::Result<u8> {
     let host_max_input_bytes = config.max_input_bytes.min(DEFAULT_MAX_INPUT_BYTES);
     config.max_input_bytes = host_max_input_bytes;
 
-    let mut documents: HashMap<String, OpenDocument> = HashMap::new();
-    let mut total_open_bytes: usize = 0;
-    let mut initialized = false;
-    let mut shutdown_requested = false;
-
-    while let Some(body) = read_lsp_frame(reader, max_frame_size(config.max_input_bytes))? {
-        let Some(msg) = parse_rpc_value(&body) else {
-            let err_resp =
-                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#;
-            write_lsp_frame(writer, err_resp)?;
-            continue;
-        };
-
-        let id_raw = msg.get_field("id").map(serialize_rpc_value);
-        let method = msg.get_field("method").and_then(|v| v.as_str());
-        let params = msg.get_field("params");
-
-        let Some(method_name) = method else {
-            if let Some(id_str) = id_raw {
-                let resp = format!(
-                    r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32600,"message":"Invalid Request"}}}}"#,
-                    id_str
-                );
-                write_lsp_frame(writer, &resp)?;
-            }
-            continue;
-        };
-
-        if method_name == "exit" {
-            return Ok(if shutdown_requested { 0 } else { 1 });
+    loop {
+        let has_frame = read_lsp_frame_into(
+            reader,
+            max_frame_size(config.max_input_bytes),
+            &mut scratch.frame_buf,
+            &mut scratch.header_line_buf,
+        )?;
+        if !has_frame {
+            break;
         }
 
-        if shutdown_requested {
-            if let Some(id_str) = id_raw {
-                let resp = format!(
-                    r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32600,"message":"Server is shutting down"}}}}"#,
-                    id_str
-                );
-                write_lsp_frame(writer, &resp)?;
-            }
-            continue;
+        let turn_res = process_lsp_turn(writer, &mut config, host_max_input_bytes, state, scratch);
+        scratch.reset_after_turn();
+        if let Some(exit_code) = turn_res? {
+            return Ok(exit_code);
         }
+    }
 
-        // TVEK-13: Enforce LSP 3.17 initialization lifecycle before processing requests or notifications
-        if !initialized && method_name != "initialize" {
-            if let Some(id_str) = id_raw {
-                let resp = format!(
-                    r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32002,"message":"Server not initialized"}}}}"#,
-                    id_str
-                );
-                write_lsp_frame(writer, &resp)?;
-            }
-            continue;
+    Ok(if state.shutdown_requested { 0 } else { 1 })
+}
+
+fn write_empty_array_result<W: Write>(
+    writer: &mut W,
+    id_str: &str,
+    resp_buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    resp_buf.clear();
+    resp_buf.reserve(id_str.len() + 32);
+    resp_buf.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+    resp_buf.extend_from_slice(id_str.as_bytes());
+    resp_buf.extend_from_slice(br#","result":[]}"#);
+    write_lsp_frame_bytes(writer, resp_buf)
+}
+
+fn process_lsp_turn<W: Write>(
+    writer: &mut W,
+    config: &mut LspConfig,
+    host_max_input_bytes: usize,
+    state: &mut ServerState,
+    scratch: &mut LspScratch,
+) -> io::Result<Option<u8>> {
+    let parsed_msg = parse_rpc_value(&scratch.frame_buf);
+    shrink_pooled_buf(&mut scratch.frame_buf);
+    let Some(mut msg) = parsed_msg else {
+        let err_resp =
+            br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#;
+        write_lsp_frame_bytes(writer, err_resp)?;
+        return Ok(None);
+    };
+
+    let id_raw = msg.get_field("id").map(serialize_rpc_value);
+    let method = msg.take_field_str("method");
+    let mut params = msg.remove_field("params");
+
+    let Some(method_name) = method else {
+        if let Some(id_str) = id_raw {
+            let resp = format!(
+                r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32600,"message":"Invalid Request"}}}}"#,
+                id_str
+            );
+            write_lsp_frame_bytes(writer, resp.as_bytes())?;
         }
+        return Ok(None);
+    };
 
-        match method_name {
-            "initialize" => {
-                if initialized {
-                    if let Some(id_str) = id_raw {
-                        let resp = format!(
-                            r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32600,"message":"Server is already initialized"}}}}"#,
-                            id_str
-                        );
-                        write_lsp_frame(writer, &resp)?;
-                    }
-                    continue;
-                }
-                initialized = true;
-                if let Some(init_opts) = params.and_then(|p| p.get_field("initializationOptions")) {
-                    apply_initialization_options(&mut config, init_opts, host_max_input_bytes);
-                }
+    if method_name == "exit" {
+        return Ok(Some(if state.shutdown_requested { 0 } else { 1 }));
+    }
+
+    if state.shutdown_requested {
+        if let Some(id_str) = id_raw {
+            let resp = format!(
+                r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32600,"message":"Server is shutting down"}}}}"#,
+                id_str
+            );
+            write_lsp_frame_bytes(writer, resp.as_bytes())?;
+        }
+        return Ok(None);
+    }
+
+    // TVEK-13: Enforce LSP 3.17 initialization lifecycle before processing requests or notifications
+    if !state.initialized && method_name != "initialize" {
+        if let Some(id_str) = id_raw {
+            let resp = format!(
+                r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32002,"message":"Server not initialized"}}}}"#,
+                id_str
+            );
+            write_lsp_frame_bytes(writer, resp.as_bytes())?;
+        }
+        return Ok(None);
+    }
+
+    match method_name.as_str() {
+        "initialize" => {
+            if state.initialized {
                 if let Some(id_str) = id_raw {
                     let resp = format!(
-                        concat!(
-                            r#"{{"jsonrpc":"2.0","id":{},"result":{{"#,
-                            r#""capabilities":{{"textDocumentSync":{{"openClose":true,"change":2}},"documentFormattingProvider":true,"codeActionProvider":{{"codeActionKinds":["quickfix","source.fixAll","source.fixAll.tvek"]}}}},"#,
-                            r#""serverInfo":{{"name":"tvek","version":""#,
-                            env!("CARGO_PKG_VERSION"),
-                            r#""}}"#,
-                            r#"}}}}"#
-                        ),
+                        r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32600,"message":"Server is already initialized"}}}}"#,
                         id_str
                     );
-                    write_lsp_frame(writer, &resp)?;
+                    write_lsp_frame_bytes(writer, resp.as_bytes())?;
                 }
+                return Ok(None);
             }
-            "initialized" | "$/cancelRequest" | "$/setTrace" => {
-                // Standard notifications requiring no response
+            state.initialized = true;
+            if let Some(init_opts) = params
+                .as_ref()
+                .and_then(|p| p.get_field("initializationOptions"))
+            {
+                apply_initialization_options(config, init_opts, host_max_input_bytes);
             }
-            "shutdown" => {
-                shutdown_requested = true;
-                if let Some(id_str) = id_raw {
-                    let resp = format!(r#"{{"jsonrpc":"2.0","id":{},"result":null}}"#, id_str);
-                    write_lsp_frame(writer, &resp)?;
-                }
+            if let Some(id_str) = id_raw {
+                let resp = format!(
+                    concat!(
+                        r#"{{"jsonrpc":"2.0","id":{},"result":{{"#,
+                        r#""capabilities":{{"textDocumentSync":{{"openClose":true,"change":2}},"documentFormattingProvider":true,"codeActionProvider":{{"codeActionKinds":["quickfix","source.fixAll","source.fixAll.tvek"]}}}},"#,
+                        r#""serverInfo":{{"name":"tvek","version":""#,
+                        env!("CARGO_PKG_VERSION"),
+                        r#""}}"#,
+                        r#"}}}}"#
+                    ),
+                    id_str
+                );
+                write_lsp_frame_bytes(writer, resp.as_bytes())?;
             }
-            "textDocument/didOpen" => {
-                if let Some(td) = params.and_then(|p| p.get_field("textDocument")) {
-                    if let (Some(uri), Some(text)) = (
-                        td.get_field("uri").and_then(|v| v.as_str()),
-                        td.get_field("text").and_then(|v| v.as_str()),
-                    ) {
-                        handle_document_update(
-                            writer,
-                            &mut documents,
-                            &mut total_open_bytes,
-                            uri,
-                            text,
-                            &config,
-                        )?;
-                    }
-                }
+        }
+        "initialized" | "$/cancelRequest" | "$/setTrace" => {
+            // Standard notifications requiring no response
+        }
+        "shutdown" => {
+            state.shutdown_requested = true;
+            if let Some(id_str) = id_raw {
+                let resp = format!(r#"{{"jsonrpc":"2.0","id":{},"result":null}}"#, id_str);
+                write_lsp_frame_bytes(writer, resp.as_bytes())?;
             }
-            "textDocument/didChange" => {
-                if let Some(p) = params {
-                    let uri_opt = p
-                        .get_field("textDocument")
-                        .and_then(|td| td.get_field("uri"))
-                        .and_then(|v| v.as_str());
-                    let changes_opt = p.get_field("contentChanges").and_then(|v| v.as_array());
-
-                    if let (Some(uri), Some(changes)) = (uri_opt, changes_opt) {
-                        handle_document_changes(
-                            writer,
-                            &mut documents,
-                            &mut total_open_bytes,
-                            uri,
-                            changes,
-                            &config,
-                        )?;
-                    }
-                }
-            }
-            "textDocument/didClose" => {
-                if let Some(uri) = params
-                    .and_then(|p| p.get_field("textDocument"))
-                    .and_then(|td| td.get_field("uri"))
-                    .and_then(|v| v.as_str())
+        }
+        "textDocument/didOpen" => {
+            if let Some(mut td) = params.as_mut().and_then(|p| p.remove_field("textDocument")) {
+                if let (Some(uri), Some(text)) =
+                    (td.take_field_str("uri"), td.take_field_str("text"))
                 {
-                    if uri.len() <= MAX_URI_BYTES {
-                        evict_document(&mut documents, &mut total_open_bytes, uri);
-                        let clear_notif = build_publish_diagnostics_notification(uri, None);
-                        write_lsp_frame(writer, &clear_notif)?;
+                    handle_document_update(
+                        writer,
+                        state,
+                        uri,
+                        text,
+                        config,
+                        &mut scratch.resp_buf,
+                    )?;
+                }
+            }
+        }
+        "textDocument/didChange" => {
+            if let Some(mut p) = params {
+                let uri_opt = p
+                    .remove_field("textDocument")
+                    .and_then(|mut td| td.take_field_str("uri"));
+                let changes_opt = p
+                    .remove_field("contentChanges")
+                    .and_then(RpcValue::into_array);
+
+                if let (Some(uri), Some(changes)) = (uri_opt, changes_opt) {
+                    handle_document_changes(
+                        writer,
+                        state,
+                        uri,
+                        changes,
+                        config,
+                        &mut scratch.resp_buf,
+                    )?;
+                }
+            }
+        }
+        "textDocument/didClose" => {
+            if let Some(uri) = params
+                .as_ref()
+                .and_then(|p| p.get_field("textDocument"))
+                .and_then(|td| td.get_field("uri"))
+                .and_then(|v| v.as_str())
+            {
+                if uri.len() <= MAX_URI_BYTES {
+                    let evicted = state.evict_document(uri);
+                    let was_rejected_dirty = state.rejected_dirty_uris.remove(uri);
+                    let should_clear = match evicted {
+                        Some(doc) => doc.had_diagnostics || was_rejected_dirty,
+                        None => was_rejected_dirty || state.rejected_dirty_uris_overflowed,
+                    };
+                    if should_clear {
+                        state.publish_diagnostics_slice(writer, uri, &[], &mut scratch.resp_buf)?;
                     }
                 }
             }
-            "textDocument/formatting" => {
-                let Some(id_str) = id_raw else {
-                    continue;
-                };
-                let uri_opt = params
-                    .and_then(|p| p.get_field("textDocument"))
-                    .and_then(|td| td.get_field("uri"))
-                    .and_then(|v| v.as_str());
+        }
+        "textDocument/formatting" => {
+            let Some(id_str) = id_raw else {
+                return Ok(None);
+            };
+            let uri_opt = params
+                .as_ref()
+                .and_then(|p| p.get_field("textDocument"))
+                .and_then(|td| td.get_field("uri"))
+                .and_then(|v| v.as_str());
 
-                let Some(uri) = uri_opt else {
-                    let resp = format!(r#"{{"jsonrpc":"2.0","id":{},"result":[]}}"#, id_str);
-                    write_lsp_frame(writer, &resp)?;
-                    continue;
-                };
+            let Some(uri) = uri_opt else {
+                write_empty_array_result(writer, &id_str, &mut scratch.resp_buf)?;
+                return Ok(None);
+            };
 
-                let Some(doc) = documents.get(uri) else {
-                    let resp = format!(r#"{{"jsonrpc":"2.0","id":{},"result":[]}}"#, id_str);
-                    write_lsp_frame(writer, &resp)?;
-                    continue;
-                };
-                let doc_text = &doc.text;
+            let Some(doc) = state.documents.get(uri) else {
+                write_empty_array_result(writer, &id_str, &mut scratch.resp_buf)?;
+                return Ok(None);
+            };
+            let doc_text = &doc.text;
 
-                let (tab_size, insert_spaces) = extract_formatting_options(params);
-                let indent = if insert_spaces {
-                    tab_size.clamp(1, 64)
-                } else {
-                    0
-                };
-                let fmt_opts = FormatOptions {
-                    minify: config.minify,
-                    indent,
-                    sort_keys: config.sort_keys,
-                    allow_comments: config.allow_comments,
-                    line_width: config.line_width,
-                    fix: false,
-                };
+            let (tab_size, insert_spaces) = extract_formatting_options(params.as_ref());
+            let indent = if insert_spaces {
+                tab_size.clamp(1, 64)
+            } else {
+                0
+            };
+            let fmt_opts = FormatOptions {
+                minify: config.minify,
+                indent,
+                sort_keys: config.sort_keys,
+                allow_comments: config.allow_comments,
+                line_width: config.line_width,
+                fix: false,
+            };
 
-                let max_out = compute_lsp_max_output_bytes(config.max_input_bytes);
-                match format_json_with_limit(doc_text.as_bytes(), &fmt_opts, max_out) {
-                    Ok(formatted_bytes) => {
-                        if formatted_bytes.as_slice() == doc_text.as_bytes() {
-                            let resp =
-                                format!(r#"{{"jsonrpc":"2.0","id":{},"result":[]}}"#, id_str);
-                            write_lsp_frame(writer, &resp)?;
-                        } else if let Ok(formatted_str) = String::from_utf8(formatted_bytes) {
-                            let (end_line, end_char) = end_position_utf16(doc_text);
-                            let mut resp =
-                                String::with_capacity(formatted_str.len().saturating_add(160));
-                            resp.push_str(r#"{"jsonrpc":"2.0","id":"#);
-                            resp.push_str(&id_str);
-                            resp.push_str(
-                                r#","result":[{"range":{"start":{"line":0,"character":0},"end":{"line":"#,
-                            );
-                            resp.push_str(&end_line.to_string());
-                            resp.push_str(r#","character":"#);
-                            resp.push_str(&end_char.to_string());
-                            resp.push_str(r#"}},"newText":""#);
-                            escape_json_string(&formatted_str, &mut resp);
-                            drop(formatted_str);
-                            resp.push_str(r#""}]}"#);
-                            write_lsp_frame(writer, &resp)?;
-                        } else {
-                            let resp =
-                                format!(r#"{{"jsonrpc":"2.0","id":{},"result":[]}}"#, id_str);
-                            write_lsp_frame(writer, &resp)?;
-                        }
+            let max_out = compute_lsp_max_output_bytes(config.max_input_bytes);
+            match format_json_into_buf(
+                doc_text.as_bytes(),
+                &fmt_opts,
+                max_out,
+                &mut scratch.fmt_buf,
+            ) {
+                Ok(()) => {
+                    if scratch.fmt_buf.as_slice() == doc_text.as_bytes() {
+                        write_empty_array_result(writer, &id_str, &mut scratch.resp_buf)?;
+                    } else {
+                        let (end_line, end_char) = end_position_utf16(doc_text);
+                        let needed = scratch
+                            .fmt_buf
+                            .len()
+                            .saturating_add(scratch.fmt_buf.len() / 4)
+                            .saturating_add(id_str.len())
+                            .saturating_add(512);
+                        prepare_pooled_resp_buf(&mut scratch.resp_buf, needed);
+                        scratch
+                            .resp_buf
+                            .extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+                        scratch.resp_buf.extend_from_slice(id_str.as_bytes());
+                        scratch.resp_buf.extend_from_slice(
+                            br#","result":[{"range":{"start":{"line":0,"character":0},"end":{"line":"#,
+                        );
+                        push_usize_ascii(&mut scratch.resp_buf, end_line);
+                        scratch.resp_buf.extend_from_slice(br#","character":"#);
+                        push_usize_ascii(&mut scratch.resp_buf, end_char);
+                        scratch.resp_buf.extend_from_slice(br#"}},"newText":""#);
+                        escape_json_bytes(&scratch.fmt_buf, &mut scratch.resp_buf);
+                        scratch.resp_buf.extend_from_slice(br#""}]}"#);
+                        write_lsp_frame_bytes(writer, &scratch.resp_buf)?;
                     }
-                    Err(_) => {
-                        let resp = format!(r#"{{"jsonrpc":"2.0","id":{},"result":[]}}"#, id_str);
-                        write_lsp_frame(writer, &resp)?;
-                    }
+                }
+                Err(_) => {
+                    write_empty_array_result(writer, &id_str, &mut scratch.resp_buf)?;
                 }
             }
-            "textDocument/codeAction" => {
-                let Some(id_str) = id_raw else {
-                    continue;
-                };
-                let uri_opt = params
-                    .and_then(|p| p.get_field("textDocument"))
-                    .and_then(|td| td.get_field("uri"))
-                    .and_then(|v| v.as_str());
+        }
+        "textDocument/codeAction" => {
+            let Some(id_str) = id_raw else {
+                return Ok(None);
+            };
+            let uri_opt = params
+                .as_ref()
+                .and_then(|p| p.get_field("textDocument"))
+                .and_then(|td| td.get_field("uri"))
+                .and_then(|v| v.as_str());
 
-                let Some(uri) = uri_opt else {
-                    let resp = format!(r#"{{"jsonrpc":"2.0","id":{},"result":[]}}"#, id_str);
-                    write_lsp_frame(writer, &resp)?;
-                    continue;
-                };
+            let Some(uri) = uri_opt else {
+                write_empty_array_result(writer, &id_str, &mut scratch.resp_buf)?;
+                return Ok(None);
+            };
 
-                let Some(doc) = documents.get(uri) else {
-                    let resp = format!(r#"{{"jsonrpc":"2.0","id":{},"result":[]}}"#, id_str);
-                    write_lsp_frame(writer, &resp)?;
-                    continue;
-                };
+            let Some(doc) = state.documents.get(uri) else {
+                write_empty_array_result(writer, &id_str, &mut scratch.resp_buf)?;
+                return Ok(None);
+            };
 
-                // TVEK-22: O(1) cached diagnostic check avoids re-linting valid documents on every cursor move
-                if !doc.has_diagnostics {
-                    let resp = format!(r#"{{"jsonrpc":"2.0","id":{},"result":[]}}"#, id_str);
-                    write_lsp_frame(writer, &resp)?;
-                    continue;
-                }
-
-                // TVEK-22: Respect params.context.only and emit a single matching CodeAction
-                let Some((action_title, action_kind, is_preferred)) =
-                    select_code_action_kind(params)
-                else {
-                    let resp = format!(r#"{{"jsonrpc":"2.0","id":{},"result":[]}}"#, id_str);
-                    write_lsp_frame(writer, &resp)?;
-                    continue;
-                };
-
-                let max_out = compute_lsp_max_output_bytes(config.max_input_bytes);
-                let fix_opts = FormatOptions {
-                    minify: config.minify,
-                    indent: 2,
-                    sort_keys: config.sort_keys,
-                    allow_comments: config.allow_comments,
-                    line_width: config.line_width,
-                    fix: true,
-                };
-
-                match format_json_with_limit(doc.text.as_bytes(), &fix_opts, max_out) {
-                    Ok(fixed_bytes) => {
-                        if let Ok(fixed_str) = String::from_utf8(fixed_bytes) {
-                            let (end_line, end_char) = end_position_utf16(&doc.text);
-                            // TVEK-22: Stream escaped URI and document text directly into `resp`
-                            // without allocating intermediate `escaped_new_text` or duplicate `edit_json` buffers.
-                            let mut resp = String::with_capacity(
-                                fixed_str
-                                    .len()
-                                    .saturating_add(uri.len())
-                                    .saturating_add(256),
-                            );
-                            resp.push_str(r#"{"jsonrpc":"2.0","id":"#);
-                            resp.push_str(&id_str);
-                            resp.push_str(r#","result":[{"title":""#);
-                            resp.push_str(action_title);
-                            resp.push_str(r#"","kind":""#);
-                            resp.push_str(action_kind);
-                            if is_preferred {
-                                resp.push_str(r#"","isPreferred":true,"edit":{"changes":{""#);
-                            } else {
-                                resp.push_str(r#"","edit":{"changes":{""#);
-                            }
-                            escape_json_string(uri, &mut resp);
-                            resp.push_str(
-                                r#"":[{"range":{"start":{"line":0,"character":0},"end":{"line":"#,
-                            );
-                            resp.push_str(&end_line.to_string());
-                            resp.push_str(r#","character":"#);
-                            resp.push_str(&end_char.to_string());
-                            resp.push_str(r#"}},"newText":""#);
-                            escape_json_string(&fixed_str, &mut resp);
-                            drop(fixed_str);
-                            resp.push_str(r#""}]}}}]}"#);
-                            write_lsp_frame(writer, &resp)?;
-                        } else {
-                            let resp =
-                                format!(r#"{{"jsonrpc":"2.0","id":{},"result":[]}}"#, id_str);
-                            write_lsp_frame(writer, &resp)?;
-                        }
-                    }
-                    Err(_) => {
-                        let resp = format!(r#"{{"jsonrpc":"2.0","id":{},"result":[]}}"#, id_str);
-                        write_lsp_frame(writer, &resp)?;
-                    }
-                }
+            // TVEK-22: O(1) cached diagnostic check avoids re-linting valid documents on every cursor move
+            if !doc.had_diagnostics {
+                write_empty_array_result(writer, &id_str, &mut scratch.resp_buf)?;
+                return Ok(None);
             }
-            _ => {
-                if let Some(id_str) = id_raw {
-                    let resp = format!(
-                        r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32601,"message":"Method not found"}}}}"#,
-                        id_str
+
+            // TVEK-22: Respect params.context.only and emit a single matching CodeAction
+            let Some((action_title, action_kind, is_preferred)) =
+                select_code_action_kind(params.as_ref())
+            else {
+                write_empty_array_result(writer, &id_str, &mut scratch.resp_buf)?;
+                return Ok(None);
+            };
+
+            let max_out = compute_lsp_max_output_bytes(config.max_input_bytes);
+            let fix_opts = FormatOptions {
+                minify: config.minify,
+                indent: 2,
+                sort_keys: config.sort_keys,
+                allow_comments: config.allow_comments,
+                line_width: config.line_width,
+                fix: true,
+            };
+
+            match format_json_into_buf(
+                doc.text.as_bytes(),
+                &fix_opts,
+                max_out,
+                &mut scratch.fmt_buf,
+            ) {
+                Ok(()) => {
+                    let (end_line, end_char) = end_position_utf16(&doc.text);
+                    // TVEK-22 / Lever 2: Stream escaped URI and formatted bytes directly into pooled `resp_buf`
+                    let needed = scratch
+                        .fmt_buf
+                        .len()
+                        .saturating_add(scratch.fmt_buf.len() / 4)
+                        .saturating_add(uri.len())
+                        .saturating_add(id_str.len())
+                        .saturating_add(512);
+                    prepare_pooled_resp_buf(&mut scratch.resp_buf, needed);
+                    scratch
+                        .resp_buf
+                        .extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+                    scratch.resp_buf.extend_from_slice(id_str.as_bytes());
+                    scratch
+                        .resp_buf
+                        .extend_from_slice(br#","result":[{"title":""#);
+                    scratch.resp_buf.extend_from_slice(action_title.as_bytes());
+                    scratch.resp_buf.extend_from_slice(br#"","kind":""#);
+                    scratch.resp_buf.extend_from_slice(action_kind.as_bytes());
+                    if is_preferred {
+                        scratch
+                            .resp_buf
+                            .extend_from_slice(br#"","isPreferred":true,"edit":{"changes":{""#);
+                    } else {
+                        scratch
+                            .resp_buf
+                            .extend_from_slice(br#"","edit":{"changes":{""#);
+                    }
+                    escape_json_bytes(uri.as_bytes(), &mut scratch.resp_buf);
+                    scratch.resp_buf.extend_from_slice(
+                        br#"":[{"range":{"start":{"line":0,"character":0},"end":{"line":"#,
                     );
-                    write_lsp_frame(writer, &resp)?;
+                    push_usize_ascii(&mut scratch.resp_buf, end_line);
+                    scratch.resp_buf.extend_from_slice(br#","character":"#);
+                    push_usize_ascii(&mut scratch.resp_buf, end_char);
+                    scratch.resp_buf.extend_from_slice(br#"}},"newText":""#);
+                    escape_json_bytes(&scratch.fmt_buf, &mut scratch.resp_buf);
+                    scratch.resp_buf.extend_from_slice(br#""}]}}}]}"#);
+                    write_lsp_frame_bytes(writer, &scratch.resp_buf)?;
                 }
+                Err(_) => {
+                    write_empty_array_result(writer, &id_str, &mut scratch.resp_buf)?;
+                }
+            }
+        }
+        _ => {
+            if let Some(id_str) = id_raw {
+                let resp = format!(
+                    r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32601,"message":"Method not found"}}}}"#,
+                    id_str
+                );
+                write_lsp_frame_bytes(writer, resp.as_bytes())?;
             }
         }
     }
 
-    Ok(if shutdown_requested { 0 } else { 1 })
+    Ok(None)
 }
 
-fn evict_document(
-    documents: &mut HashMap<String, OpenDocument>,
-    total_open_bytes: &mut usize,
-    uri: &str,
-) -> Option<String> {
-    if let Some(old_doc) = documents.remove(uri) {
-        let removed_cost = uri.len().saturating_add(old_doc.text.len());
-        *total_open_bytes = total_open_bytes.saturating_sub(removed_cost);
-        Some(old_doc.text)
-    } else {
-        None
-    }
-}
-
-/// Inserts or updates a document in the bounded store. If any resource limit is exceeded
+/// Inserts or updates a document in the bounded store, taking ownership of `uri` and `text`
+/// so no full-document clone occurs on `didOpen`. If any resource limit is exceeded
 /// (`MAX_URI_BYTES`, `config.max_input_bytes`, `MAX_OPEN_DOCUMENTS`, or aggregate memory cap),
 /// evicts any stale cached entry for `uri` so subsequent `textDocument/formatting` requests
 /// never format stale text (TVEK-10 / TVEK-11).
 fn handle_document_update<W: Write>(
     writer: &mut W,
-    documents: &mut HashMap<String, OpenDocument>,
-    total_open_bytes: &mut usize,
-    uri: &str,
-    text: &str,
+    state: &mut ServerState,
+    mut uri: String,
+    mut text: String,
     config: &LspConfig,
+    resp_buf: &mut Vec<u8>,
 ) -> io::Result<()> {
     if uri.len() > MAX_URI_BYTES {
         return Ok(());
@@ -435,7 +674,7 @@ fn handle_document_update<W: Write>(
 
     // Evict any prior version first so `total_open_bytes` reflects remaining documents
     // and stale text is never retained if the new update is rejected (TVEK-11).
-    let _ = evict_document(documents, total_open_bytes, uri);
+    let _ = state.evict_document(&uri);
 
     let max_aggregate = config
         .max_input_bytes
@@ -445,26 +684,27 @@ fn handle_document_update<W: Write>(
     let entry_cost = uri.len().saturating_add(text.len());
 
     if text.len() > config.max_input_bytes
-        || documents.len() >= MAX_OPEN_DOCUMENTS
-        || total_open_bytes.saturating_add(entry_cost) > max_aggregate
+        || state.documents.len() >= MAX_OPEN_DOCUMENTS
+        || state.total_open_bytes.saturating_add(entry_cost) > max_aggregate
     {
-        let diag = (
-            0,
-            0,
-            0,
-            "Document exceeds maximum allowed size or open document capacity".to_string(),
-        );
-        let notif = build_publish_diagnostics_notification(uri, Some(diag));
-        return write_lsp_frame(writer, &notif);
+        return state.publish_rejected_doc_diagnostic(writer, uri, resp_buf);
     }
 
-    let has_diagnostics = publish_diagnostics_for_doc(writer, uri, text, config)?;
-    *total_open_bytes = total_open_bytes.saturating_add(entry_cost);
-    documents.insert(
-        uri.to_string(),
+    let had_diagnostics = publish_diagnostics_for_doc(writer, &uri, &text, config, resp_buf)?;
+    state.rejected_dirty_uris.remove(uri.as_str());
+    let new_total = state.total_open_bytes.saturating_add(entry_cost);
+    state.total_open_bytes = new_total;
+    ensure_initial_edit_slack(
+        &mut text,
+        config.max_input_bytes,
+        max_aggregate.saturating_sub(new_total),
+    );
+    tighten_uri_capacity(&mut uri);
+    state.documents.insert(
+        uri,
         OpenDocument {
-            text: text.to_string(),
-            has_diagnostics,
+            text,
+            had_diagnostics,
         },
     );
     Ok(())
@@ -475,11 +715,11 @@ fn handle_document_update<W: Write>(
 /// (PERF-03 / TVEK-10 / TVEK-11 / TVEK-19).
 fn handle_document_changes<W: Write>(
     writer: &mut W,
-    documents: &mut HashMap<String, OpenDocument>,
-    total_open_bytes: &mut usize,
-    uri: &str,
-    changes: &[RpcValue],
+    state: &mut ServerState,
+    mut uri: String,
+    changes: Vec<RpcValue>,
     config: &LspConfig,
+    resp_buf: &mut Vec<u8>,
 ) -> io::Result<()> {
     if uri.len() > MAX_URI_BYTES || changes.is_empty() {
         return Ok(());
@@ -487,34 +727,45 @@ fn handle_document_changes<W: Write>(
 
     // Remove the document from `documents` first so `total_open_bytes` reflects other open documents
     // and any rejected change leaves the stale document evicted (TVEK-11 / TVEK-19).
-    let mut doc_opt = evict_document(documents, total_open_bytes, uri);
+    let old_doc = state.evict_document(&uri);
+    let old_had_diags = old_doc.as_ref().is_some_and(|d| d.had_diagnostics);
+    let mut doc_opt = old_doc.map(|d| d.text);
+    let mut had_full_sync = false;
 
-    for change in changes {
-        let Some(new_text) = change.get_field("text").and_then(|v| v.as_str()) else {
+    for mut change in changes {
+        let Some(new_text) = change.take_field_str("text") else {
+            if old_had_diags {
+                state.mark_rejected_uri_dirty(uri);
+            }
             return Ok(());
         };
         let range = change.get_field("range");
-        let doc = match (range, doc_opt.as_mut()) {
-            (Some(_), None) => {
-                // Reject relative range edits when the document was never opened or was evicted (TVEK-19).
-                return Ok(());
+        match range {
+            None => {
+                if new_text.len() > config.max_input_bytes {
+                    return state.publish_rejected_doc_diagnostic(writer, uri, resp_buf);
+                }
+                doc_opt = Some(new_text);
+                had_full_sync = true;
             }
-            (Some(_), Some(existing)) => existing,
-            (None, _) => doc_opt.get_or_insert_with(String::new),
-        };
-        if !apply_incremental_change(doc, range, new_text, config.max_input_bytes) {
-            let diag = (
-                0,
-                0,
-                0,
-                "Document exceeds maximum allowed size or open document capacity".to_string(),
-            );
-            let notif = build_publish_diagnostics_notification(uri, Some(diag));
-            return write_lsp_frame(writer, &notif);
+            Some(range_val) => {
+                let Some(existing) = doc_opt.as_mut() else {
+                    // Reject relative range edits when the document was never opened or was evicted (TVEK-19).
+                    return Ok(());
+                };
+                if !apply_incremental_change(
+                    existing,
+                    Some(range_val),
+                    &new_text,
+                    config.max_input_bytes,
+                ) {
+                    return state.publish_rejected_doc_diagnostic(writer, uri, resp_buf);
+                }
+            }
         }
     }
 
-    let Some(doc) = doc_opt else {
+    let Some(mut doc) = doc_opt else {
         return Ok(());
     };
 
@@ -526,26 +777,28 @@ fn handle_document_changes<W: Write>(
     let entry_cost = uri.len().saturating_add(doc.len());
 
     if doc.len() > config.max_input_bytes
-        || documents.len() >= MAX_OPEN_DOCUMENTS
-        || total_open_bytes.saturating_add(entry_cost) > max_aggregate
+        || state.documents.len() >= MAX_OPEN_DOCUMENTS
+        || state.total_open_bytes.saturating_add(entry_cost) > max_aggregate
     {
-        let diag = (
-            0,
-            0,
-            0,
-            "Document exceeds maximum allowed size or open document capacity".to_string(),
-        );
-        let notif = build_publish_diagnostics_notification(uri, Some(diag));
-        return write_lsp_frame(writer, &notif);
+        return state.publish_rejected_doc_diagnostic(writer, uri, resp_buf);
     }
 
-    let has_diagnostics = publish_diagnostics_for_doc(writer, uri, &doc, config)?;
-    *total_open_bytes = total_open_bytes.saturating_add(entry_cost);
-    documents.insert(
-        uri.to_string(),
+    let had_diagnostics = publish_diagnostics_for_doc(writer, &uri, &doc, config, resp_buf)?;
+    state.rejected_dirty_uris.remove(uri.as_str());
+    let new_total = state.total_open_bytes.saturating_add(entry_cost);
+    state.total_open_bytes = new_total;
+    let agg_headroom = max_aggregate.saturating_sub(new_total);
+    if had_full_sync {
+        ensure_initial_edit_slack(&mut doc, config.max_input_bytes, agg_headroom);
+    } else {
+        replenish_edit_slack_if_low(&mut doc, config.max_input_bytes, agg_headroom);
+    }
+    tighten_uri_capacity(&mut uri);
+    state.documents.insert(
+        uri,
         OpenDocument {
             text: doc,
-            has_diagnostics,
+            had_diagnostics,
         },
     );
     Ok(())
@@ -760,6 +1013,7 @@ fn publish_diagnostics_for_doc<W: Write>(
     uri: &str,
     text: &str,
     config: &LspConfig,
+    resp_buf: &mut Vec<u8>,
 ) -> io::Result<bool> {
     let max_mem = compute_lsp_max_output_bytes(config.max_input_bytes);
     let errs = lint_json_multi_with_options(
@@ -768,7 +1022,7 @@ fn publish_diagnostics_for_doc<W: Write>(
         max_mem,
         MAX_LINT_DIAGNOSTICS,
     );
-    let has_diagnostics = !errs.is_empty();
+    let had_diagnostics = !errs.is_empty();
     let mut diags: Vec<(usize, usize, usize, String)> = Vec::with_capacity(errs.len());
     let mut pos_cursor = Utf16PositionCursor::new(text);
     for err in errs {
@@ -796,63 +1050,53 @@ fn publish_diagnostics_for_doc<W: Write>(
         diags.push((line_0, char_0, char_end, err.message));
     }
 
-    let notif = build_publish_diagnostics_notification_multi(uri, &diags);
-    write_lsp_frame(writer, &notif)?;
-    Ok(has_diagnostics)
+    write_publish_diagnostics_notification(uri, &diags, resp_buf);
+    write_lsp_frame_bytes(writer, resp_buf)?;
+    Ok(had_diagnostics)
 }
 
-fn build_publish_diagnostics_notification(
-    uri: &str,
-    diag: Option<(usize, usize, usize, String)>,
-) -> String {
-    match diag {
-        None => build_publish_diagnostics_notification_multi(uri, &[]),
-        Some(single) => build_publish_diagnostics_notification_multi(uri, &[single]),
-    }
-}
-
-fn build_publish_diagnostics_notification_multi(
+fn write_publish_diagnostics_notification(
     uri: &str,
     diags: &[(usize, usize, usize, String)],
-) -> String {
-    let mut escaped_uri = String::with_capacity(uri.len());
-    escape_json_string(uri, &mut escaped_uri);
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    let needed = 128usize
+        .saturating_add(uri.len())
+        .saturating_add(diags.len().saturating_mul(128));
+    if out.capacity() < needed {
+        out.reserve(needed - out.len());
+    }
+
+    out.extend_from_slice(
+        br#"{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":""#,
+    );
+    escape_json_bytes(uri.as_bytes(), out);
 
     if diags.is_empty() {
-        return format!(
-            r#"{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":"{}","diagnostics":[]}}}}"#,
-            escaped_uri
-        );
+        out.extend_from_slice(br#"","diagnostics":[]}}"#);
+        return;
     }
 
-    let mut out = String::with_capacity(128 + escaped_uri.len() + diags.len() * 128);
-    out.push_str(
-        r#"{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":""#,
-    );
-    out.push_str(&escaped_uri);
-    out.push_str(r#"","diagnostics":["#);
-
-    use std::fmt::Write as _;
-
-    let mut escaped_msg = String::new();
+    out.extend_from_slice(br#"","diagnostics":["#);
     for (idx, (line, start_char, end_char, message)) in diags.iter().enumerate() {
         if idx > 0 {
-            out.push(',');
+            out.push(b',');
         }
-        escaped_msg.clear();
-        escape_json_string(message, &mut escaped_msg);
-        let _ = write!(
-            out,
-            concat!(
-                r#"{{"range":{{"start":{{"line":{},"character":{}}},"end":{{"line":{},"character":{}}}}},"#,
-                r#""severity":1,"source":"tvek","message":"{}"}}"#
-            ),
-            line, start_char, line, end_char, escaped_msg
-        );
+        out.extend_from_slice(br#"{"range":{"start":{"line":"#);
+        push_usize_ascii(out, *line);
+        out.extend_from_slice(br#","character":"#);
+        push_usize_ascii(out, *start_char);
+        out.extend_from_slice(br#"},"end":{"line":"#);
+        push_usize_ascii(out, *line);
+        out.extend_from_slice(br#","character":"#);
+        push_usize_ascii(out, *end_char);
+        out.extend_from_slice(br#"}},"severity":1,"source":"tvek","message":""#);
+        escape_json_bytes(message.as_bytes(), out);
+        out.extend_from_slice(br#""}"#);
     }
 
-    out.push_str("]}}");
-    out
+    out.extend_from_slice(b"]}}");
 }
 
 /// Stateful forward cursor that converts monotonically increasing byte offsets in `text` into
@@ -1089,19 +1333,37 @@ pub fn read_lsp_frame<R: BufRead>(
     reader: &mut R,
     max_body_bytes: usize,
 ) -> io::Result<Option<Vec<u8>>> {
+    let mut body = Vec::new();
+    let mut line_buf = Vec::with_capacity(128);
+    if read_lsp_frame_into(reader, max_body_bytes, &mut body, &mut line_buf)? {
+        Ok(Some(body))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Reads a single `Content-Length` framed JSON-RPC message into pooled `frame_buf` (`Lever 1`).
+/// Enforces DoS safety: never pre-allocates blindly to an untrusted `Content-Length` header
+/// before reading bytes (caps initial reservation beyond current capacity at `<= 64 KiB` and
+/// grows incrementally in bounded chunks as bytes arrive from `reader`, while reusing warm capacity).
+fn read_lsp_frame_into<R: BufRead>(
+    reader: &mut R,
+    max_body_bytes: usize,
+    frame_buf: &mut Vec<u8>,
+    line_buf: &mut Vec<u8>,
+) -> io::Result<bool> {
     let mut content_length: Option<usize> = None;
     let mut header_count = 0usize;
-    let mut line_buf: Vec<u8> = Vec::with_capacity(128);
 
     loop {
         line_buf.clear();
         let bytes_read = (&mut *reader)
             .take((MAX_HEADER_LINE_BYTES as u64) + 1)
-            .read_until(b'\n', &mut line_buf)?;
+            .read_until(b'\n', line_buf)?;
 
         if bytes_read == 0 {
             if header_count == 0 && content_length.is_none() {
-                return Ok(None);
+                return Ok(false);
             }
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -1116,7 +1378,7 @@ pub fn read_lsp_frame<R: BufRead>(
             ));
         }
 
-        let trimmed = trim_ascii_crlf(&line_buf);
+        let trimmed = trim_ascii_crlf(line_buf);
         if trimmed.is_empty() {
             break;
         }
@@ -1171,26 +1433,72 @@ pub fn read_lsp_frame<R: BufRead>(
         )
     })?;
 
-    let mut body = Vec::with_capacity(len.min(MAX_FRAME_PREALLOC_BYTES));
-    (&mut *reader).take(len as u64).read_to_end(&mut body)?;
-    if body.len() != len {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "Unexpected EOF while reading LSP frame body",
-        ));
+    frame_buf.clear();
+    let initial_cap = len.min(MAX_FRAME_PREALLOC_BYTES);
+    if frame_buf.capacity() < initial_cap {
+        frame_buf.reserve(initial_cap - frame_buf.len());
     }
-    Ok(Some(body))
+
+    let mut remaining = len;
+    while remaining > 0 {
+        let avail = match reader.fill_buf() {
+            Ok(slice) => slice,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Unexpected EOF while reading LSP frame body",
+            ));
+        }
+        let take_n = avail.len().min(remaining).min(MAX_FRAME_PREALLOC_BYTES);
+        frame_buf.extend_from_slice(&avail[..take_n]);
+        reader.consume(take_n);
+        remaining -= take_n;
+    }
+
+    Ok(true)
+}
+
+#[inline]
+fn format_usize_ascii(mut n: usize, dst: &mut [u8; 20]) -> &[u8] {
+    if n == 0 {
+        dst[19] = b'0';
+        return &dst[19..20];
+    }
+    let mut pos = 20usize;
+    while n > 0 {
+        pos -= 1;
+        dst[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    &dst[pos..20]
+}
+
+#[inline]
+fn push_usize_ascii(out: &mut Vec<u8>, n: usize) {
+    let mut tmp = [0u8; 20];
+    out.extend_from_slice(format_usize_ascii(n, &mut tmp));
+}
+
+fn write_lsp_frame_bytes<W: Write>(writer: &mut W, payload: &[u8]) -> io::Result<()> {
+    let mut digits = [0u8; 20];
+    let len_ascii = format_usize_ascii(payload.len(), &mut digits);
+    let mut hdr = [0u8; 40];
+    let prefix = b"Content-Length: ";
+    hdr[..prefix.len()].copy_from_slice(prefix);
+    let end_digits = prefix.len() + len_ascii.len();
+    hdr[prefix.len()..end_digits].copy_from_slice(len_ascii);
+    hdr[end_digits..end_digits + 4].copy_from_slice(b"\r\n\r\n");
+    writer.write_all(&hdr[..end_digits + 4])?;
+    writer.write_all(payload)?;
+    writer.flush()
 }
 
 /// Writes a single `Content-Length` framed JSON-RPC message and flushes the stream.
 pub fn write_lsp_frame<W: Write>(writer: &mut W, payload: &str) -> io::Result<()> {
-    write!(
-        writer,
-        "Content-Length: {}\r\n\r\n{}",
-        payload.len(),
-        payload
-    )?;
-    writer.flush()
+    write_lsp_frame_bytes(writer, payload.as_bytes())
 }
 
 fn trim_ascii_crlf(mut bytes: &[u8]) -> &[u8] {
@@ -1202,6 +1510,59 @@ fn trim_ascii_crlf(mut bytes: &[u8]) -> &[u8] {
         }
     }
     bytes
+}
+
+/// Escapes valid UTF-8 `bytes` as a JSON string body into `out` using SIMD/SWAR plain-ASCII
+/// skipping and bulk `extend_from_slice` copies for contiguous safe spans (`>= 0x20` excluding `"` and `\`).
+fn escape_json_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+    let mut last_flush = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        i += skip_plain_ascii_string_bytes(&bytes[i..]);
+        if i >= bytes.len() {
+            break;
+        }
+        let b = bytes[i];
+        let escaped: Option<&[u8]> = match b {
+            b'"' => Some(b"\\\""),
+            b'\\' => Some(b"\\\\"),
+            0x08 => Some(b"\\b"),
+            0x0C => Some(b"\\f"),
+            b'\n' => Some(b"\\n"),
+            b'\r' => Some(b"\\r"),
+            b'\t' => Some(b"\\t"),
+            0x00..=0x1F => None,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+
+        if i > last_flush {
+            out.extend_from_slice(&bytes[last_flush..i]);
+        }
+        if let Some(esc_bytes) = escaped {
+            out.extend_from_slice(esc_bytes);
+        } else {
+            let hex = b"0123456789abcdef";
+            let esc_u = [
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                hex[((b >> 4) & 0xF) as usize],
+                hex[(b & 0xF) as usize],
+            ];
+            out.extend_from_slice(&esc_u);
+        }
+        i += 1;
+        last_flush = i;
+    }
+
+    if last_flush < bytes.len() {
+        out.extend_from_slice(&bytes[last_flush..]);
+    }
 }
 
 /// Escapes `s` into `out` using an 8-byte SWAR scan and bulk slice copies (PERF-02).
@@ -1272,6 +1633,34 @@ impl RpcValue {
                     .rev()
                     .find_map(|(k, v)| if k == key { Some(v) } else { None })
             }
+            _ => None,
+        }
+    }
+
+    fn remove_field(&mut self, key: &str) -> Option<RpcValue> {
+        match self {
+            RpcValue::Object(entries) => {
+                let idx = entries.iter().rposition(|(k, _)| k == key)?;
+                Some(entries.swap_remove(idx).1)
+            }
+            _ => None,
+        }
+    }
+
+    fn take_str(&mut self) -> Option<String> {
+        match self {
+            RpcValue::Str(s) => Some(std::mem::take(s)),
+            _ => None,
+        }
+    }
+
+    fn take_field_str(&mut self, key: &str) -> Option<String> {
+        self.remove_field(key).and_then(|mut v| v.take_str())
+    }
+
+    fn into_array(self) -> Option<Vec<RpcValue>> {
+        match self {
+            RpcValue::Array(arr) => Some(arr),
             _ => None,
         }
     }
@@ -1601,8 +1990,9 @@ impl<'a> RpcParser<'a> {
             .map(ToString::to_string)
     }
 
-    /// Strict RFC 8259 string parser with 8-byte SWAR scanning, zero-escape single-memcpy
-    /// fast-path, and bulk slice appending between escapes (PERF-01 / PERF-02).
+    /// Strict RFC 8259 string parser with SIMD/SWAR scanning, zero-escape single-memcpy
+    /// fast-path, and `Vec<u8>` bulk slice appending + single-pass `String::from_utf8` validation
+    /// for escaped strings (PERF-01 / PERF-02 / Lever 1).
     fn parse_string(&mut self) -> Option<String> {
         if *self.input.get(self.pos)? != b'"' {
             return None;
@@ -1631,35 +2021,34 @@ impl<'a> RpcParser<'a> {
             self.pos += 1;
         }
 
-        // Escaped path: flush initial clean slice and decode escapes + subsequent runs in bulk
-        let first_clean = std::str::from_utf8(&self.input[start..self.pos]).ok()?;
-        let mut out = String::with_capacity(
-            first_clean
-                .len()
-                .saturating_add(64)
-                .min(MAX_FRAME_PREALLOC_BYTES),
-        );
-        out.push_str(first_clean);
+        // Escaped path: scan ahead to the closing unescaped `"` of THIS string so `out: Vec<u8>`
+        // is pre-sized strictly to `raw_escaped_len = close_quote - start` (never remaining frame bytes),
+        // copy unescaped spans in bulk via `extend_from_slice`, and validate UTF-8 once at the end.
+        let rel_close = find_closing_quote_offset(&self.input[self.pos..])?;
+        let raw_escaped_len = (self.pos - start).saturating_add(rel_close);
+
+        let mut out: Vec<u8> = Vec::with_capacity(raw_escaped_len);
+        out.extend_from_slice(&self.input[start..self.pos]);
 
         loop {
             self.pos += 1; // skip `\`
             let esc = *self.input.get(self.pos)?;
             self.pos += 1;
             match esc {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'/' => out.push('/'),
-                b'b' => out.push('\u{0008}'),
-                b'f' => out.push('\u{000C}'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
+                b'"' => out.push(b'"'),
+                b'\\' => out.push(b'\\'),
+                b'/' => out.push(b'/'),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0C),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
                 b'u' => {
                     let code = self.read_hex4()?;
                     if (0xDC00..=0xDFFF).contains(&code) {
                         return None;
                     }
-                    if (0xD800..=0xDBFF).contains(&code) {
+                    let ch = if (0xD800..=0xDBFF).contains(&code) {
                         if self.pos + 2 > self.input.len()
                             || self.input[self.pos] != b'\\'
                             || self.input[self.pos + 1] != b'u'
@@ -1673,10 +2062,12 @@ impl<'a> RpcParser<'a> {
                         }
                         let combined =
                             0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                        out.push(char::from_u32(combined)?);
+                        char::from_u32(combined)?
                     } else {
-                        out.push(char::from_u32(code as u32)?);
-                    }
+                        char::from_u32(code as u32)?
+                    };
+                    let mut utf8_buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
                 }
                 _ => return None,
             }
@@ -1690,16 +2081,19 @@ impl<'a> RpcParser<'a> {
                 let b = self.input[self.pos];
                 if b == b'"' {
                     if self.pos > run_start {
-                        let span = std::str::from_utf8(&self.input[run_start..self.pos]).ok()?;
-                        out.push_str(span);
+                        out.extend_from_slice(&self.input[run_start..self.pos]);
                     }
                     self.pos += 1;
-                    return Some(out);
+                    let max_extra = (out.len() / 4).clamp(64, MAX_EDIT_SLACK_BYTES * 2);
+                    if out.capacity() > out.len().saturating_add(max_extra) {
+                        let slack = (out.len() / 16).min(MAX_EDIT_SLACK_BYTES);
+                        out.shrink_to(out.len().saturating_add(slack));
+                    }
+                    return String::from_utf8(out).ok();
                 }
                 if b == b'\\' {
                     if self.pos > run_start {
-                        let span = std::str::from_utf8(&self.input[run_start..self.pos]).ok()?;
-                        out.push_str(span);
+                        out.extend_from_slice(&self.input[run_start..self.pos]);
                     }
                     break;
                 }
@@ -1729,6 +2123,32 @@ impl<'a> RpcParser<'a> {
         self.pos += 4;
         Some(val)
     }
+}
+
+/// Scans forward from the first `\` in an escaped string (skipping `\` + escaped byte) to find
+/// the unescaped closing `"` of that string so `Vec::with_capacity` reserves only that string's raw span.
+#[inline]
+fn find_closing_quote_offset(slice: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    while i < slice.len() {
+        i += skip_plain_ascii_string_bytes(&slice[i..]);
+        if i >= slice.len() {
+            return None;
+        }
+        match slice[i] {
+            b'"' => return Some(i),
+            b'\\' => {
+                if i + 1 >= slice.len() {
+                    return None;
+                }
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1815,8 +2235,10 @@ mod tests {
         let _ = run_server_loop(&mut reader, &mut writer, LspConfig::default()).unwrap();
 
         let frames = read_all_frames(&writer);
-        // Frame 0 is initialize response; Frames 1..=3 are publishDiagnostics notifications
-        assert_eq!(frames.len(), 4);
+        // Frame 0 is initialize response; Frame 1 is didOpen error diagnostic;
+        // Frame 2 is didChange clearing diagnostics (`[]`). Because the document is now clean,
+        // didClose emits no redundant `publishDiagnostics([])` (Lever 3).
+        assert_eq!(frames.len(), 3);
 
         let diags_1 = frames[1]
             .get_field("params")
@@ -1838,13 +2260,6 @@ mod tests {
             .and_then(|d| d.as_array())
             .unwrap();
         assert!(diags_2.is_empty());
-
-        let diags_3 = frames[3]
-            .get_field("params")
-            .and_then(|p| p.get_field("diagnostics"))
-            .and_then(|d| d.as_array())
-            .unwrap();
-        assert!(diags_3.is_empty());
     }
 
     #[test]
@@ -2572,6 +2987,598 @@ mod tests {
             assert_eq!(offset_to_utf16_position(&doc, line3_off), (3, 0));
             assert_eq!(utf16_position_to_byte_offset(&doc, 2, 0), Some(line2_off));
             assert_eq!(utf16_position_to_byte_offset(&doc, 3, 0), Some(line3_off));
+        }
+    }
+
+    #[test]
+    fn test_lsp_conditional_did_close_clean_dirty_rejected_and_bounded_overflow() {
+        let small_cfg = LspConfig {
+            max_input_bytes: 32,
+            ..LspConfig::default()
+        };
+
+        let mut stream = String::new();
+        stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        // (a) Clean open -> didOpen publishes `[]`, didClose must NOT emit `publishDiagnostics([])`
+        stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///clean.json","languageId":"json","version":1,"text":"{\"a\":1}"}}}"#,
+        ));
+        stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///clean.json"}}}"#,
+        ));
+        // Closing an unopened clean URI must also emit nothing
+        stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///never_opened.json"}}}"#,
+        ));
+
+        // (b) Dirty open -> didOpen publishes 1 diag, didClose MUST emit `publishDiagnostics([])`
+        stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///dirty.json","languageId":"json","version":1,"text":"{\"a\":1,}"}}}"#,
+        ));
+        stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///dirty.json"}}}"#,
+        ));
+        // Duplicate didClose after clearing must emit nothing
+        stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///dirty.json"}}}"#,
+        ));
+
+        // (c) Rejected/oversized didOpen (> 32 bytes) -> emits error diag without entering `documents`,
+        // followed by didClose -> MUST emit `publishDiagnostics([])`
+        stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///oversized.json","languageId":"json","version":1,"text":"{\"key_exceeding_thirty_two_bytes\": 12345}"}}}"#,
+        ));
+        stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///oversized.json"}}}"#,
+        ));
+
+        // (c2) Valid didOpen followed by oversized didChange -> evicts doc and emits error diag,
+        // followed by didClose -> MUST emit `publishDiagnostics([])`
+        stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///grew.json","languageId":"json","version":1,"text":"{\"a\":1}"}}}"#,
+        ));
+        stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///grew.json","version":2},"contentChanges":[{"text":"{\"key_exceeding_thirty_two_bytes\": 12345}"}]}}"#,
+        ));
+        stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///grew.json"}}}"#,
+        ));
+
+        let mut reader = Cursor::new(stream.into_bytes());
+        let mut writer = Vec::new();
+        let _ = run_server_loop(&mut reader, &mut writer, small_cfg.clone()).unwrap();
+
+        let frames = read_all_frames(&writer);
+        // Expected frames:
+        // 0: initialize
+        // 1: clean.json didOpen ([])
+        // 2: dirty.json didOpen ([1 err])
+        // 3: dirty.json didClose ([])
+        // 4: oversized.json didOpen ([1 err])
+        // 5: oversized.json didClose ([])
+        // 6: grew.json didOpen ([])
+        // 7: grew.json didChange ([1 err])
+        // 8: grew.json didClose ([])
+        assert_eq!(frames.len(), 9);
+
+        let uri_and_count = |idx: usize| -> (String, usize) {
+            let p = frames[idx].get_field("params").unwrap();
+            let u = p.get_field("uri").and_then(|v| v.as_str()).unwrap();
+            let d = p
+                .get_field("diagnostics")
+                .and_then(|v| v.as_array())
+                .unwrap();
+            (u.to_string(), d.len())
+        };
+        assert_eq!(uri_and_count(1), ("file:///clean.json".to_string(), 0));
+        assert_eq!(uri_and_count(2), ("file:///dirty.json".to_string(), 1));
+        assert_eq!(uri_and_count(3), ("file:///dirty.json".to_string(), 0));
+        assert_eq!(uri_and_count(4), ("file:///oversized.json".to_string(), 1));
+        assert_eq!(uri_and_count(5), ("file:///oversized.json".to_string(), 0));
+        assert_eq!(uri_and_count(6), ("file:///grew.json".to_string(), 0));
+        assert_eq!(uri_and_count(7), ("file:///grew.json".to_string(), 1));
+        assert_eq!(uri_and_count(8), ("file:///grew.json".to_string(), 0));
+
+        // Verify `rejected_dirty_uris` is strictly capped at `MAX_OPEN_DOCUMENTS` (1,024)
+        let mut overflow_stream = String::new();
+        overflow_stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        for i in 0..(MAX_OPEN_DOCUMENTS + 10) {
+            overflow_stream.push_str(&frame_msg(&format!(
+                r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///rej_{}.json","languageId":"json","version":1,"text":"{{\"key_exceeding_thirty_two_bytes\": 12345}}"}}}}}}"#,
+                i
+            )));
+        }
+        let mut ov_reader = Cursor::new(overflow_stream.into_bytes());
+        let mut ov_writer = Vec::new();
+        let mut ov_state = ServerState::new();
+        let mut ov_scratch = LspScratch::new();
+        let _ = run_server_loop_with_state(
+            &mut ov_reader,
+            &mut ov_writer,
+            small_cfg.clone(),
+            &mut ov_state,
+            &mut ov_scratch,
+        )
+        .unwrap();
+        assert_eq!(ov_state.rejected_dirty_uris.len(), MAX_OPEN_DOCUMENTS);
+        assert!(ov_state.rejected_dirty_uris_overflowed);
+
+        // Closing any of those rejected URIs (even one evicted from the 1,024 set) still clears diagnostics,
+        // while a known clean open document still skips `publishDiagnostics([])`.
+        let mut follow_stream = String::new();
+        follow_stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///still_clean.json","languageId":"json","version":1,"text":"{\"a\":1}"}}}"#,
+        ));
+        follow_stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///still_clean.json"}}}"#,
+        ));
+        follow_stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///rej_0.json"}}}"#,
+        ));
+        let mut f_reader = Cursor::new(follow_stream.into_bytes());
+        let mut f_writer = Vec::new();
+        let _ = run_server_loop_with_state(
+            &mut f_reader,
+            &mut f_writer,
+            small_cfg,
+            &mut ov_state,
+            &mut ov_scratch,
+        )
+        .unwrap();
+        let f_frames = read_all_frames(&f_writer);
+        // Frame 0: still_clean.json didOpen ([]); still_clean.json didClose skipped; Frame 1: rej_0.json didClose ([])
+        assert_eq!(f_frames.len(), 2);
+        assert_eq!(
+            f_frames[1]
+                .get_field("params")
+                .and_then(|p| p.get_field("uri"))
+                .and_then(|v| v.as_str()),
+            Some("file:///rej_0.json")
+        );
+    }
+
+    #[test]
+    fn test_lsp_scratch_pooling_4mib_shrink_warm_reuse_and_eof_dos() {
+        // 1. Early EOF DoS safety: untrusted large Content-Length must never pre-allocate blindly
+        let claimed_80mb = "Content-Length: 80000000\r\n\r\n{\"short\":1}";
+        let mut cold_frame = Vec::new();
+        let mut hdr_line = Vec::new();
+        let mut cold_reader = Cursor::new(claimed_80mb.as_bytes());
+        let eof_err = read_lsp_frame_into(
+            &mut cold_reader,
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &mut cold_frame,
+            &mut hdr_line,
+        )
+        .unwrap_err();
+        assert_eq!(eof_err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(
+            cold_frame.capacity() <= MAX_FRAME_PREALLOC_BYTES * 2,
+            "Cold frame_buf capacity ({}) must be bounded <= 128 KiB on early EOF",
+            cold_frame.capacity()
+        );
+
+        // Warm `frame_buf` (256 KiB) must not grow at all on early EOF with huge Content-Length
+        let mut warm_frame = Vec::with_capacity(SCRATCH_SHRINK_TARGET_CAPACITY);
+        let warm_cap_before = warm_frame.capacity();
+        let mut warm_reader = Cursor::new(claimed_80mb.as_bytes());
+        let warm_err = read_lsp_frame_into(
+            &mut warm_reader,
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &mut warm_frame,
+            &mut hdr_line,
+        )
+        .unwrap_err();
+        assert_eq!(warm_err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(warm_frame.capacity(), warm_cap_before);
+
+        // 2. Warm <= 4 MiB turn retains scratch capacities across turns
+        let mut med_doc = String::from("{");
+        for i in 0..2_500 {
+            if i > 0 {
+                med_doc.push(',');
+            }
+            med_doc.push_str(&format!("\"k{:05}\":{}", i, i));
+        }
+        med_doc.push('}');
+        let mut esc_med = String::new();
+        escape_json_string(&med_doc, &mut esc_med);
+
+        let mut warm_stream = String::new();
+        warm_stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        warm_stream.push_str(&frame_msg(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///med.json","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+            esc_med
+        )));
+        warm_stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///med.json"},"options":{"tabSize":2,"insertSpaces":true}}}"#,
+        ));
+
+        let mut state = ServerState::new();
+        let mut scratch = LspScratch::new();
+        let mut w_reader = Cursor::new(warm_stream.into_bytes());
+        let mut w_writer = Vec::new();
+        let _ = run_server_loop_with_state(
+            &mut w_reader,
+            &mut w_writer,
+            LspConfig::default(),
+            &mut state,
+            &mut scratch,
+        )
+        .unwrap();
+        assert!(scratch.frame_buf.capacity() >= med_doc.len());
+        assert!(scratch.frame_buf.capacity() <= MAX_RETAINED_SCRATCH_CAPACITY);
+        assert!(scratch.fmt_buf.capacity() >= med_doc.len());
+        assert!(scratch.resp_buf.capacity() >= med_doc.len());
+
+        // 3. > 4 MiB turn shrinks `frame_buf`, `fmt_buf`, and `resp_buf` back to ~256 KiB (`<= 4 MiB`)
+        let val_chunk = "x".repeat(1000);
+        let mut big_doc = String::with_capacity(4_400_000);
+        big_doc.push('{');
+        for i in 0..4_250 {
+            if i > 0 {
+                big_doc.push(',');
+            }
+            big_doc.push_str(&format!("\"k{:05}\":\"{}\"", i, val_chunk));
+        }
+        big_doc.push('}');
+        assert!(big_doc.len() > MAX_RETAINED_SCRATCH_CAPACITY);
+
+        let mut esc_big = String::with_capacity(big_doc.len() + 32_768);
+        escape_json_string(&big_doc, &mut esc_big);
+
+        let mut big_stream = String::with_capacity(esc_big.len() + 512);
+        big_stream.push_str(&frame_msg(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///big.json","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+            esc_big
+        )));
+        big_stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///big.json"},"options":{"tabSize":2,"insertSpaces":true}}}"#,
+        ));
+        big_stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///big.json"}}}"#,
+        ));
+
+        let mut b_reader = Cursor::new(big_stream.into_bytes());
+        let mut b_writer = Vec::new();
+        let _ = run_server_loop_with_state(
+            &mut b_reader,
+            &mut b_writer,
+            LspConfig::default(),
+            &mut state,
+            &mut scratch,
+        )
+        .unwrap();
+
+        for (name, cap) in [
+            ("frame_buf", scratch.frame_buf.capacity()),
+            ("fmt_buf", scratch.fmt_buf.capacity()),
+            ("resp_buf", scratch.resp_buf.capacity()),
+        ] {
+            assert!(
+                (SCRATCH_SHRINK_TARGET_CAPACITY..=MAX_RETAINED_SCRATCH_CAPACITY).contains(&cap),
+                "{} capacity ({}) must shrink into [256 KiB, 4 MiB] after > 4 MiB turn",
+                name,
+                cap
+            );
+        }
+
+        // Verify the > 4 MiB formatting response is valid framed JSON-RPC
+        let mut cursor = Cursor::new(b_writer.as_slice());
+        let diag_frame = read_lsp_frame(&mut cursor, DEFAULT_MAX_OUTPUT_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(parse_rpc_value(&diag_frame).is_some());
+        let fmt_frame = read_lsp_frame(&mut cursor, DEFAULT_MAX_OUTPUT_BYTES)
+            .unwrap()
+            .unwrap();
+        let fmt_rpc = parse_rpc_value(&fmt_frame).unwrap();
+        let new_text = fmt_rpc
+            .get_field("result")
+            .and_then(|r| r.as_array())
+            .and_then(|a| a.first())
+            .and_then(|e| e.get_field("newText"))
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(new_text.starts_with("{\n  \"k00000\": \""));
+        assert!(read_lsp_frame(&mut cursor, DEFAULT_MAX_OUTPUT_BYTES)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn test_rpc_parse_string_surrogates_escapes_utf8_and_edit_slack() {
+        // 1. Valid escapes, BMP `\uXXXX`, astral surrogate pairs, and > 4 KiB escaped strings
+        let valid_json =
+            br#"{"s":"\"\\\/\b\f\n\r\t\u0000\u00e9\uD83D\uDE80\uD800\uDC00\uDBFF\uDFFF"}"#;
+        let parsed = parse_rpc_value(valid_json).unwrap();
+        assert_eq!(
+            parsed.get_field("s").and_then(|v| v.as_str()),
+            Some("\"\\/\u{0008}\u{000C}\n\r\t\0é🚀\u{10000}\u{10FFFF}")
+        );
+
+        let long_payload = "\\n🚀\\\"ok\\\"".repeat(700); // > 4 KiB raw escaped slice
+        let long_json = format!("{{\"long\":\"{}\"}}", long_payload);
+        let parsed_long = parse_rpc_value(long_json.as_bytes()).unwrap();
+        assert_eq!(
+            parsed_long.get_field("long").and_then(|v| v.as_str()),
+            Some(("\n🚀\"ok\"".repeat(700)).as_str())
+        );
+
+        // 2. Reject raw control bytes < 0x20 both before and after escapes
+        for ctrl in 0x00u8..=0x1Fu8 {
+            let mut raw_before = Vec::from(&b"{\"k\":\""[..]);
+            raw_before.push(ctrl);
+            raw_before.extend_from_slice(b"\"}");
+            assert!(parse_rpc_value(&raw_before).is_none());
+
+            let mut raw_after = Vec::from(&b"{\"k\":\"\\n"[..]);
+            raw_after.push(ctrl);
+            raw_after.extend_from_slice(b"\"}");
+            assert!(parse_rpc_value(&raw_after).is_none());
+        }
+
+        // 3. Reject invalid escapes, lone surrogates, and invalid UTF-8 (including split across escapes)
+        let bad_inputs: &[&[u8]] = &[
+            br#"{"k":"\x41"}"#,
+            br#"{"k":"\a"}"#,
+            br#"{"k":"\'"}"#,
+            br#"{"k":"\u123G"}"#,
+            br#"{"k":"\u12"}"#,
+            br#"{"k":"\uD800"}"#,
+            br#"{"k":"\uD800x"}"#,
+            br#"{"k":"\uD800\n"}"#,
+            br#"{"k":"\uD800\u0041"}"#,
+            br#"{"k":"\uD800\uD800"}"#,
+            br#"{"k":"\uDC00"}"#,
+            br#"{"k":"\uDFFF"}"#,
+            b"{\"k\":\"\x80\"}",
+            b"{\"k\":\"\xC3\\n\"}",
+            b"{\"k\":\"\xC3\\u0083\"}",
+            b"{\"k\":\"\\n\x80\"}",
+            b"{\"k\":\"\xC0\x80\"}",
+        ];
+        for bad in bad_inputs {
+            assert!(
+                parse_rpc_value(bad).is_none(),
+                "Expected None for malformed input {:?}",
+                bad
+            );
+        }
+
+        // 4. Verify `escape_json_bytes` matches `escape_json_string` across all control bytes, quotes, and UTF-8
+        let mut sample = String::from("plain \"quote\" \\slash\\ 🚀é");
+        for c in 0x00u8..=0x1Fu8 {
+            sample.push(c as char);
+        }
+        let mut expected_esc = String::new();
+        escape_json_string(&sample, &mut expected_esc);
+        let mut actual_esc = Vec::new();
+        escape_json_bytes(sample.as_bytes(), &mut actual_esc);
+        assert_eq!(actual_esc.as_slice(), expected_esc.as_bytes());
+
+        // 5. Verify `didOpen` moves `String` with bounded edit slack (`min(len/16, 64 KiB)`)
+        //    keep `total_open_bytes` exact, and splice incremental `didChange` without reallocating
+        let mut doc_body = String::from("{\n");
+        for i in 0..1_000 {
+            if i > 0 {
+                doc_body.push_str(",\n");
+            }
+            doc_body.push_str(&format!("  \"field_{:04}\": {}", i, i));
+        }
+        doc_body.push_str("\n}\n");
+        let mut esc_doc = String::new();
+        escape_json_string(&doc_body, &mut esc_doc);
+
+        let uri = "file:///slack.json";
+        let mut stream = String::new();
+        stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        stream.push_str(&frame_msg(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+            uri, esc_doc
+        )));
+
+        let mut state = ServerState::new();
+        let mut scratch = LspScratch::new();
+        let mut reader = Cursor::new(stream.into_bytes());
+        let mut writer = Vec::new();
+        let _ = run_server_loop_with_state(
+            &mut reader,
+            &mut writer,
+            LspConfig::default(),
+            &mut state,
+            &mut scratch,
+        )
+        .unwrap();
+
+        let stored = state.documents.get(uri).unwrap();
+        let expected_slack = (doc_body.len() / 16).min(MAX_EDIT_SLACK_BYTES);
+        assert_eq!(stored.text.len(), doc_body.len());
+        assert_eq!(state.total_open_bytes, uri.len() + doc_body.len());
+        assert!(stored.text.capacity() >= stored.text.len() + expected_slack);
+        let ptr_before = stored.text.as_ptr();
+        let cap_before = stored.text.capacity();
+
+        // Incremental splice (`0` -> `12345` on line 1) reuses reserved slack with zero reallocation
+        let inc_frame = frame_msg(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{}","version":2}},"contentChanges":[{{"range":{{"start":{{"line":1,"character":16}},"end":{{"line":1,"character":17}}}},"text":"12345"}}]}}}}"#,
+            uri
+        ));
+        let mut reader2 = Cursor::new(inc_frame.into_bytes());
+        let _ = run_server_loop_with_state(
+            &mut reader2,
+            &mut writer,
+            LspConfig::default(),
+            &mut state,
+            &mut scratch,
+        )
+        .unwrap();
+
+        let stored_after = state.documents.get(uri).unwrap();
+        assert_eq!(stored_after.text.len(), doc_body.len() + 4);
+        assert_eq!(state.total_open_bytes, uri.len() + doc_body.len() + 4);
+        assert_eq!(stored_after.text.as_ptr(), ptr_before);
+        assert_eq!(stored_after.text.capacity(), cap_before);
+    }
+
+    #[test]
+    fn test_pentest_unicode_escape_inflation_uri_shrink_and_bulk_delete_capacity_clamp() {
+        // PoC (a): `\u0061` 6x raw-to-decoded string inflation + trailing frame whitespace
+        // must clamp both `uri.capacity()` and `doc.text.capacity()` (and `rejected_dirty_uris` keys).
+        let inflated_uri_raw = format!("file:///{}.json", "\\u0061".repeat(400)); // ~2.4 KiB raw -> 413B URI
+        let expected_uri = format!("file:///{}.json", "a".repeat(400));
+
+        // Document `{"aaaa...": 1}` encoded via `\u0061` inside JSON-RPC `"text"` string (`\\u0061`)
+        let inner_doc_escaped = format!("{{\\\"{}\\\":1}}", "\\\\u0061".repeat(4_000));
+        let raw_json_body = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{}\",\"languageId\":\"{}\",\"version\":1,\"text\":\"{}\"}}}}}}{}",
+            inflated_uri_raw,
+            "\\u006a".repeat(900), // 5.4 KiB field preceding body
+            inner_doc_escaped,
+            " ".repeat(128 * 1024), // 128 KiB trailing frame whitespace
+        );
+
+        let mut state = ServerState::new();
+        let mut scratch = LspScratch::new();
+        let mut stream = String::new();
+        stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        stream.push_str(&frame_msg(&raw_json_body));
+
+        let mut reader = Cursor::new(stream.into_bytes());
+        let mut writer = Vec::new();
+        let _ = run_server_loop_with_state(
+            &mut reader,
+            &mut writer,
+            LspConfig::default(),
+            &mut state,
+            &mut scratch,
+        )
+        .unwrap();
+
+        let (stored_uri_key, stored_doc) = state.documents.get_key_value(&expected_uri).unwrap();
+        assert!(
+            stored_uri_key.capacity() <= stored_uri_key.len() + MAX_URI_SPARE_CAPACITY,
+            "Stored URI capacity ({}) must be clamped <= len ({}) + 64",
+            stored_uri_key.capacity(),
+            stored_uri_key.len()
+        );
+        let slack = (stored_doc.text.len() / 16).min(MAX_EDIT_SLACK_BYTES);
+        let max_excess = (slack * 2).max(256);
+        assert!(
+            stored_doc.text.capacity() <= stored_doc.text.len() + max_excess,
+            "Stored doc capacity ({}) must be clamped <= len ({}) + max_excess ({})",
+            stored_doc.text.capacity(),
+            stored_doc.text.len(),
+            max_excess
+        );
+
+        // Rejected oversized `didOpen` with `\u0061`-inflated URI also shrinks key in `rejected_dirty_uris`
+        let rej_uri_raw = format!("file:///rej_{}.json", "\\u0061".repeat(300));
+        let expected_rej_uri = format!("file:///rej_{}.json", "a".repeat(300));
+        let small_cfg = LspConfig {
+            max_input_bytes: 16,
+            ..LspConfig::default()
+        };
+        let rej_frame = frame_msg(&format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{}\",\"languageId\":\"json\",\"version\":1,\"text\":\"{{\\\"exceeds_sixteen_bytes\\\":12345}}\"}}}}}}",
+            rej_uri_raw
+        ));
+        let mut rej_reader = Cursor::new(rej_frame.into_bytes());
+        let _ = run_server_loop_with_state(
+            &mut rej_reader,
+            &mut writer,
+            small_cfg,
+            &mut state,
+            &mut scratch,
+        )
+        .unwrap();
+        let rej_stored = state.rejected_dirty_uris.get(&expected_rej_uri).unwrap();
+        assert!(rej_stored.capacity() <= rej_stored.len() + MAX_URI_SPARE_CAPACITY);
+
+        // PoC (b): `didOpen` large payload (~1.5 MiB) followed by incremental `didChange` shrinking
+        // to `"{}"` (2 bytes) immediately reclaims excess `doc.text.capacity()`.
+        let mut large_lines = String::with_capacity(1_600_000);
+        large_lines.push_str("{\n");
+        let line_val = "v".repeat(500);
+        let num_entries = 3_000usize;
+        for i in 0..num_entries {
+            if i > 0 {
+                large_lines.push_str(",\n");
+            }
+            large_lines.push_str(&format!("  \"k{:05}\": \"{}\"", i, line_val));
+        }
+        large_lines.push_str("\n}");
+        assert!(large_lines.len() > 1_500_000);
+
+        let (end_line, end_col) = end_position_utf16(&large_lines);
+        let mut esc_large = String::with_capacity(large_lines.len() + 32_768);
+        escape_json_string(&large_lines, &mut esc_large);
+
+        let shrink_uri = "file:///bulk_delete.json";
+        let mut bulk_stream = String::new();
+        bulk_stream.push_str(&frame_msg(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+            shrink_uri, esc_large
+        )));
+        bulk_stream.push_str(&frame_msg(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{}","version":2}},"contentChanges":[{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":{},"character":{}}}}},"text":"{{}}"}}]}}}}"#,
+            shrink_uri, end_line, end_col
+        )));
+
+        let mut b_reader = Cursor::new(bulk_stream.into_bytes());
+        let _ = run_server_loop_with_state(
+            &mut b_reader,
+            &mut writer,
+            LspConfig::default(),
+            &mut state,
+            &mut scratch,
+        )
+        .unwrap();
+
+        let shrunk_doc = state.documents.get(shrink_uri).unwrap();
+        assert_eq!(shrunk_doc.text, "{}");
+        assert!(
+            shrunk_doc.text.capacity() <= 2 + 256,
+            "Incremental bulk delete must immediately reclaim 1.5 MiB capacity (got {})",
+            shrunk_doc.text.capacity()
+        );
+
+        // Advisory F-fc5b5e88 & F-b36f8b39: for `needed` in `(2 MiB, 4 MiB]`, `prepare_pooled_resp_buf`
+        // caps capacity right at `MAX_RETAINED_SCRATCH_CAPACITY` (`4 MiB`) across cold (`0`, `256 KiB`),
+        // `<= 2 MiB`, and `(2 MiB, 4 MiB)` initial capacities so >25% escape expansion (e.g. 2.4 MiB -> 3.4 MiB)
+        // never overflows `needed` into a ~6 MiB Vec doubling + 256 KiB shrink thrash cycle.
+        for init_cap in [
+            0usize,
+            SCRATCH_SHRINK_TARGET_CAPACITY,
+            1_500_000,
+            MAX_RETAINED_SCRATCH_CAPACITY / 2,
+            2_600_000,
+        ] {
+            for target_needed in [
+                (MAX_RETAINED_SCRATCH_CAPACITY / 2) + 1,
+                3_000_000,
+                MAX_RETAINED_SCRATCH_CAPACITY,
+            ] {
+                let mut pooled_resp = Vec::with_capacity(init_cap);
+                prepare_pooled_resp_buf(&mut pooled_resp, target_needed);
+                assert_eq!(
+                    pooled_resp.capacity(),
+                    MAX_RETAINED_SCRATCH_CAPACITY,
+                    "init_cap={} target_needed={} must reserve exact 4 MiB pool ceiling",
+                    init_cap,
+                    target_needed
+                );
+            }
         }
     }
 }
