@@ -881,3 +881,190 @@ fn adversarial_2_5_mib_formatting_warm_pool_repeated_turns_exact_output() {
         assert_eq!(frame, &expected_frame, "mismatch on warm turn {}", idx);
     }
 }
+
+// ============================================================================
+// 6. F-b36f8b39 High-Escape (2 MiB, 4 MiB] Boundary & v0.1.6 Version Lockstep
+// ============================================================================
+
+#[test]
+fn adversarial_f_b36f8b39_high_escape_2_to_4_mib_cold_and_post_shrink() {
+    // Construct a ~2.40 MiB 4-space-indented object with 68,000 short keys and quote/backslash-heavy
+    // values (~40% JSON escape expansion > 25% heuristic) so:
+    // - input len  ~= 2.40 MiB
+    // - fmt_buf    ~= 2.27 MiB
+    // - needed     ~= 2.84 MiB in (2 MiB, 4 MiB]
+    // - resp_buf   ~= 3.18 MiB (> needed, yet <= 4 MiB MAX_RETAINED_SCRATCH_CAPACITY!)
+    let num_keys = 68_000usize;
+    let mut hi_esc_doc = String::with_capacity(2_600_000);
+    hi_esc_doc.push_str("{\n");
+    for i in 0..num_keys {
+        hi_esc_doc.push_str(&format!(
+            "    \"k{:05}\": \"\\\"\\\"\\\"\\\"\\n_01234567\"",
+            i
+        ));
+        if i + 1 < num_keys {
+            hi_esc_doc.push_str(",\n");
+        } else {
+            hi_esc_doc.push('\n');
+        }
+    }
+    hi_esc_doc.push_str("}\n");
+
+    let mib = 1024 * 1024;
+    assert!(
+        hi_esc_doc.len() >= 23 * mib / 10 && hi_esc_doc.len() <= 25 * mib / 10,
+        "expected ~2.3-2.5 MiB input, got {} bytes",
+        hi_esc_doc.len()
+    );
+
+    let expected_fmt =
+        String::from_utf8(format_json(hi_esc_doc.as_bytes(), &FormatOptions::default()).unwrap())
+            .unwrap();
+    let expected_escaped = json_escape_str(&expected_fmt);
+    assert!(
+        expected_escaped.len() > (expected_fmt.len() * 135) / 100,
+        "expected >35% JSON escape expansion ({} vs {})",
+        expected_escaped.len(),
+        expected_fmt.len()
+    );
+    assert!(
+        expected_escaped.len() > 3 * mib && expected_escaped.len() < 4 * mib,
+        "expected escaped output in (3 MiB, 4 MiB), got {}",
+        expected_escaped.len()
+    );
+
+    // Oversized >4.5 MiB document to trigger post-turn shrink down to 256 KiB
+    let mut shrink_trigger_doc = String::with_capacity(4_800_000);
+    shrink_trigger_doc.push_str("{\"canary\":[");
+    for i in 0..55_000 {
+        if i > 0 {
+            shrink_trigger_doc.push(',');
+        }
+        shrink_trigger_doc.push_str(&format!(
+            "{{\"n\":{},\"s\":\"POST_SHRINK_CANARY_SENTINEL_{:05}_XXXXXXXXXXXXXXXXXXXXXXXXXXXX\"}}",
+            i, i
+        ));
+    }
+    shrink_trigger_doc.push_str("]}");
+    assert!(shrink_trigger_doc.len() > 4 * mib);
+
+    let mut stream: Vec<u8> = Vec::new();
+    stream.extend_from_slice(&frame_str(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    ));
+
+    // Phase 1: Cold start -> open high-escape doc -> format 3 times back-to-back
+    stream.extend_from_slice(&frame_str(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///hiesc.json","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+        json_escape_str(&hi_esc_doc)
+    )));
+    for req_id in [10, 11, 12] {
+        stream.extend_from_slice(&frame_str(&format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"textDocument/formatting","params":{{"textDocument":{{"uri":"file:///hiesc.json"}},"options":{{"tabSize":2,"insertSpaces":true}}}}}}"#,
+            req_id
+        )));
+    }
+
+    // Phase 2: Open & format >4 MiB doc so `reset_after_turn` shrinks `fmt_buf` & `resp_buf` to 256 KiB, then close it
+    stream.extend_from_slice(&frame_str(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///huge_canary.json","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+        json_escape_str(&shrink_trigger_doc)
+    )));
+    stream.extend_from_slice(&frame_str(
+        r#"{"jsonrpc":"2.0","id":20,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///huge_canary.json"},"options":{"tabSize":2,"insertSpaces":true}}}"#,
+    ));
+    stream.extend_from_slice(&frame_str(
+        r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///huge_canary.json"}}}"#,
+    ));
+
+    // Phase 3: Post-shrink -> format high-escape (2 MiB, 4 MiB] doc 3 more times + tiny doc check
+    for req_id in [30, 31, 32] {
+        stream.extend_from_slice(&frame_str(&format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"textDocument/formatting","params":{{"textDocument":{{"uri":"file:///hiesc.json"}},"options":{{"tabSize":2,"insertSpaces":true}}}}}}"#,
+            req_id
+        )));
+    }
+    stream.extend_from_slice(&frame_str(
+        r#"{"jsonrpc":"2.0","id":99,"method":"shutdown","params":null}"#,
+    ));
+    stream.extend_from_slice(&frame_str(r#"{"jsonrpc":"2.0","method":"exit"}"#));
+
+    let mut reader = Cursor::new(stream);
+    let mut writer = Vec::new();
+    let code = run_server_loop(&mut reader, &mut writer, LspConfig::default()).unwrap();
+    assert_eq!(code, 0);
+
+    let frames = collect_output_frames(&writer);
+    // [0] init, [1] open hiesc, [2..5] fmt 10..12, [5] open huge, [6] fmt huge, (close huge = 0 frames), [7..10] fmt 30..32, [10] shutdown
+    assert_eq!(frames.len(), 11);
+
+    let end_line = num_keys + 2; // `{\n` + 68_000 lines + `}\n` => line 68_002, col 0
+    for &(frame_idx, req_id) in &[
+        (2usize, 10usize),
+        (3, 11),
+        (4, 12),
+        (7, 30),
+        (8, 31),
+        (9, 32),
+    ] {
+        let f = &frames[frame_idx];
+        assert!(
+            !f.contains("POST_SHRINK_CANARY_SENTINEL"),
+            "canary leaked into frame {}",
+            frame_idx
+        );
+        let expected_frame = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"result":[{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":{},"character":0}}}},"newText":"{}"}}]}}"#,
+            req_id, end_line, expected_escaped
+        );
+        assert_eq!(f, &expected_frame, "mismatch on req_id {}", req_id);
+    }
+}
+
+#[test]
+fn adversarial_version_lockstep_0_1_6() {
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.6");
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cargo_toml = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let pyproject_toml = std::fs::read_to_string(root.join("pyproject.toml")).unwrap();
+    let readme_md = std::fs::read_to_string(root.join("README.md")).unwrap();
+
+    assert!(
+        cargo_toml
+            .lines()
+            .any(|l| l.trim() == r#"version = "0.1.6""#),
+        "Cargo.toml missing exact version = \"0.1.6\""
+    );
+    assert!(
+        pyproject_toml
+            .lines()
+            .any(|l| l.trim() == r#"version = "0.1.6""#),
+        "pyproject.toml missing exact version = \"0.1.6\""
+    );
+    assert!(
+        readme_md.contains("tvek 0.1.6"),
+        "README.md missing `tvek 0.1.6` --version documentation"
+    );
+
+    // Also verify LSP `initialize` reports `serverInfo.version == "0.1.6"`
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&frame_str(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    ));
+    stream.extend_from_slice(&frame_str(
+        r#"{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}"#,
+    ));
+    stream.extend_from_slice(&frame_str(r#"{"jsonrpc":"2.0","method":"exit"}"#));
+
+    let mut reader = Cursor::new(stream);
+    let mut writer = Vec::new();
+    let code = run_server_loop(&mut reader, &mut writer, LspConfig::default()).unwrap();
+    assert_eq!(code, 0);
+    let frames = collect_output_frames(&writer);
+    assert!(
+        frames[0].contains(r#""serverInfo":{"name":"tvek","version":"0.1.6"}"#),
+        "unexpected initialize serverInfo: {}",
+        frames[0]
+    );
+}
