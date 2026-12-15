@@ -1,0 +1,27 @@
+THIRD-PARTY NOTICES AND ATTRIBUTIONS
+====================================
+
+This file details third-party software, libraries, and standard components incorporated or referenced by `tvek`.
+
+1. ZERO THIRD-PARTY CRATE DEPENDENCIES
+--------------------------------------
+`tvek` is implemented entirely in pure Rust using the Rust standard library (`std`) only.
+- `[dependencies]` is empty.
+- `[dev-dependencies]` is empty.
+- `[build-dependencies]` is empty.
+
+Verification via `cargo tree` confirms that `tvek` has no external runtime, build-time, or test-time crate dependencies.
+
+
+2. RUST STANDARD LIBRARY (`std`)
+---------------------------------
+`tvek` relies exclusively upon the Rust Standard Library, distributed under the Rust project's dual licensing terms:
+- MIT License: https://opensource.org/licenses/MIT
+- Apache License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0
+
+Copyright (c) The Rust Project Developers (https://github.com/rust-lang/rust).
+
+
+3. FXHASH ALGORITHM ATTRIBUTION
+---------------------------------
+The internal high-performance hash algorithm used for duplicate key detection in object sorting and lexing (`src/lexer.rs`) is a clean-room implementation inspired by the fast hashing techniques pioneered by the Rust compiler (`rustc-hash` / Firefox `fxhash`), made available under the MIT License and Apache License, Version 2.0.
