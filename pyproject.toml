@@ -1,10 +1,10 @@
 [build-system]
-requires = ["maturin>=1.9,<2.0"]
+requires = ["maturin>=1.9.3,<2.0"]
 build-backend = "maturin"
 
 [project]
 name = "tvek"
-version = "0.1.6"
+version = "0.1.7"
 description = "Zero-dependency, ultra-fast RFC 8259 JSON linter and formatter"
 readme = "README.md"
 requires-python = ">=3.8"

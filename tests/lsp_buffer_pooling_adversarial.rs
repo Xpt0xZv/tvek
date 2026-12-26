@@ -1610,8 +1610,8 @@ fn adversarial_third_party_notices_packaging_contract() {
         .find(|l| l.starts_with("requires") && l.contains('='))
         .expect("pyproject.toml [build-system] missing requires entry");
     assert!(
-        requires_line.contains(r#""maturin>=1.9,<2.0""#),
-        "pyproject.toml [build-system].requires must pin \"maturin>=1.9,<2.0\": {requires_line}"
+        requires_line.contains(r#""maturin>=1.9.3,<2.0""#),
+        "pyproject.toml [build-system].requires must pin \"maturin>=1.9.3,<2.0\": {requires_line}"
     );
 
     let project_section = toml_section(&pyproject_toml, "[project]");
@@ -1770,9 +1770,10 @@ fn assert_pinned_maturin_action_steps(workflow_name: &str, yml: &str, expected_c
             "{workflow_name}: non-canonical maturin-version {ver}"
         );
         let minor: u32 = parts[0].parse().unwrap();
+        let patch: u32 = parts[1].parse().unwrap();
         assert!(
-            minor >= 9,
-            "{workflow_name}: maturin-version {ver} must be >= v1.9.x for PEP 639 support"
+            (minor, patch) >= (9, 3),
+            "{workflow_name}: maturin-version {ver} must be >= v1.9.3 for PEP 639 support"
         );
     }
     assert_eq!(
