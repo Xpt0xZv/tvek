@@ -883,7 +883,7 @@ fn adversarial_2_5_mib_formatting_warm_pool_repeated_turns_exact_output() {
 }
 
 // ============================================================================
-// 6. F-b36f8b39 High-Escape (2 MiB, 4 MiB] Boundary & v0.1.6 Version Lockstep
+// 6. F-b36f8b39 High-Escape (2 MiB, 4 MiB] Boundary & Dynamic Version Lockstep
 // ============================================================================
 
 #[test]
@@ -1021,33 +1021,95 @@ fn adversarial_f_b36f8b39_high_escape_2_to_4_mib_cold_and_post_shrink() {
     }
 }
 
+fn toml_section<'a>(content: &'a str, header: &str) -> &'a str {
+    let mut in_section = false;
+    let mut start = 0usize;
+    let mut offset = 0usize;
+    for line in content.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_section {
+                return &content[start..offset];
+            }
+            if trimmed == header {
+                in_section = true;
+                start = offset + line.len();
+            }
+        }
+        offset += line.len();
+    }
+    if in_section {
+        &content[start..]
+    } else {
+        panic!("missing TOML section {header}");
+    }
+}
+
+fn nested_array_bomb(depth: usize, copies: usize, trailing_comma: bool) -> String {
+    let mut unit = String::with_capacity(depth * 2 + 1);
+    for _ in 0..depth {
+        unit.push('[');
+    }
+    unit.push('0');
+    for _ in 0..depth {
+        unit.push(']');
+    }
+
+    let mut doc = String::with_capacity(copies * (unit.len() + 1) + 3);
+    doc.push('[');
+    for i in 0..copies {
+        if i > 0 {
+            doc.push(',');
+        }
+        doc.push_str(&unit);
+    }
+    if trailing_comma {
+        doc.push(',');
+    }
+    doc.push(']');
+    doc
+}
+
 #[test]
-fn adversarial_version_lockstep_0_1_6() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.6");
+fn adversarial_version_lockstep() {
+    let ver = env!("CARGO_PKG_VERSION");
+    let parts: Vec<&str> = ver.split('.').collect();
+    assert_eq!(parts.len(), 3, "CARGO_PKG_VERSION must be X.Y.Z, got {ver}");
+    assert!(
+        parts.iter().all(|p| !p.is_empty()
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && (p.len() == 1 || !p.starts_with('0'))),
+        "CARGO_PKG_VERSION segments must be canonical numeric SemVer identifiers, got {ver}"
+    );
 
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let cargo_toml = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
     let pyproject_toml = std::fs::read_to_string(root.join("pyproject.toml")).unwrap();
     let readme_md = std::fs::read_to_string(root.join("README.md")).unwrap();
 
+    let expected_ver_line = format!(r#"version = "{ver}""#);
+    let package_section = toml_section(&cargo_toml, "[package]");
+    let project_section = toml_section(&pyproject_toml, "[project]");
+
     assert!(
-        cargo_toml
+        package_section
             .lines()
-            .any(|l| l.trim() == r#"version = "0.1.6""#),
-        "Cargo.toml missing exact version = \"0.1.6\""
+            .any(|l| l.trim() == expected_ver_line),
+        "Cargo.toml [package] missing exact {expected_ver_line}"
     );
     assert!(
-        pyproject_toml
+        project_section
             .lines()
-            .any(|l| l.trim() == r#"version = "0.1.6""#),
-        "pyproject.toml missing exact version = \"0.1.6\""
+            .any(|l| l.trim() == expected_ver_line),
+        "pyproject.toml [project] missing exact {expected_ver_line}"
     );
+    let expected_readme_ver = format!("tvek {ver}");
     assert!(
-        readme_md.contains("tvek 0.1.6"),
-        "README.md missing `tvek 0.1.6` --version documentation"
+        readme_md.contains(&expected_readme_ver),
+        "README.md missing `{expected_readme_ver}` --version documentation"
     );
 
-    // Also verify LSP `initialize` reports `serverInfo.version == "0.1.6"`
+    // Also verify LSP `initialize` reports `serverInfo.version == env!("CARGO_PKG_VERSION")`
     let mut stream = Vec::new();
     stream.extend_from_slice(&frame_str(
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
@@ -1062,9 +1124,712 @@ fn adversarial_version_lockstep_0_1_6() {
     let code = run_server_loop(&mut reader, &mut writer, LspConfig::default()).unwrap();
     assert_eq!(code, 0);
     let frames = collect_output_frames(&writer);
+    let expected_server_info = format!(r#""serverInfo":{{"name":"tvek","version":"{ver}"}}"#);
     assert!(
-        frames[0].contains(r#""serverInfo":{"name":"tvek","version":"0.1.6"}"#),
+        frames[0].contains(&expected_server_info),
         "unexpected initialize serverInfo: {}",
         frames[0]
+    );
+}
+
+// ============================================================================
+// 7. F-3b9e60aa Output Ceiling, F-1e57b4a8 (2 MiB, 4 MiB] Pre-Warm & Notices
+// ============================================================================
+
+#[test]
+fn adversarial_f_3b9e60aa_lsp_max_output_bytes_ceiling_and_clamp() {
+    let mib = 1024 * 1024;
+    let kib = 1024;
+
+    // A. `maxSize: 104857599` (1 byte below DEFAULT_MAX_INPUT_BYTES) must still clamp
+    //    `max_out` to `min(maxSize * 4, 256 MiB) == 256 MiB` and reject expansions > 256 MiB
+    //    without panicking or corrupting subsequent turns.
+    {
+        // Depth 501 (within MAX_DEPTH 512) with tabSize=64 expands each depth-500 nested array
+        // to ~15.97 MB; 18 copies is ~18 KiB input -> ~287 MB (> 256 MiB) output.
+        let bomb_256m = nested_array_bomb(500, 18, false);
+        assert!(bomb_256m.len() < 20 * kib);
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"initializationOptions":{"maxSize":104857599}}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///bomb256.json","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+            json_escape_str(&bomb_256m)
+        )));
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":10,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///bomb256.json"},"options":{"tabSize":64,"insertSpaces":true}}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///bomb256.json"}}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///ok.json","languageId":"json","version":1,"text":"{\"z\":1}"}}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":11,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///ok.json"},"options":{"tabSize":2,"insertSpaces":true}}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":99,"method":"shutdown","params":null}"#,
+        ));
+        stream.extend_from_slice(&frame_str(r#"{"jsonrpc":"2.0","method":"exit"}"#));
+
+        let mut reader = Cursor::new(stream);
+        let mut writer = Vec::new();
+        let code = run_server_loop(&mut reader, &mut writer, LspConfig::default()).unwrap();
+        assert_eq!(code, 0);
+
+        let frames = collect_output_frames(&writer);
+        // [0] init, [1] diag bomb, [2] fmt bomb -> [], [3] diag ok, [4] fmt ok, [5] shutdown
+        assert_eq!(frames.len(), 6);
+        assert!(frames[1].contains(r#""diagnostics":[]"#));
+        assert_eq!(frames[2], r#"{"jsonrpc":"2.0","id":10,"result":[]}"#);
+        assert!(frames[3].contains(r#""diagnostics":[]"#));
+        assert_eq!(
+            frames[4],
+            r#"{"jsonrpc":"2.0","id":11,"result":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":7}},"newText":"{\n  \"z\": 1\n}\n"}]}"#
+        );
+    }
+
+    // B. `maxSize: 524288` (512 KiB -> 2 MiB output cap) must reject a compact array that
+    //    expands > 2 MiB on both `formatting` and `codeAction`, returning `[]` cleanly while
+    //    keeping the session alive for subsequent valid and auto-fixable documents.
+    {
+        // 30 copies of depth-200 nested arrays = ~12 KiB input -> ~2.28 MiB formatted output (indent=2).
+        let bomb_2m = nested_array_bomb(200, 30, false);
+        let bomb_2m_fix = nested_array_bomb(200, 30, true);
+        let expanded = format_json(bomb_2m.as_bytes(), &FormatOptions::default()).unwrap();
+        assert!(
+            expanded.len() > 2 * mib,
+            "expected > 2 MiB expansion, got {} bytes",
+            expanded.len()
+        );
+        assert!(tvek::format_json_with_limit(
+            bomb_2m.as_bytes(),
+            &FormatOptions::default(),
+            2 * mib
+        )
+        .is_err());
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"initializationOptions":{"maxSize":524288}}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///fmt2m.json","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+            json_escape_str(&bomb_2m)
+        )));
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":10,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///fmt2m.json"},"options":{"tabSize":2,"insertSpaces":true}}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///fix2m.json","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+            json_escape_str(&bomb_2m_fix)
+        )));
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":11,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///fix2m.json"},"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"context":{"diagnostics":[]}}}"#,
+        ));
+        // Confirm session survives with normal formatting + quickfix turns
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///after.json","languageId":"json","version":1,"text":"{\"a\":1}"}}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":12,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///after.json"},"options":{"tabSize":2,"insertSpaces":true}}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///after_fix.json","languageId":"json","version":1,"text":"{\"b\":2,}"}}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":13,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///after_fix.json"},"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"context":{"diagnostics":[]}}}"#,
+        ));
+        // Oversized input (524289 bytes > 512 KiB) must be rejected cleanly on didOpen
+        let over_input = format!("\"{}\"", "x".repeat(524_287));
+        assert_eq!(over_input.len(), 524_289);
+        stream.extend_from_slice(&frame_str(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///over.json","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+            json_escape_str(&over_input)
+        )));
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":14,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///over.json"},"options":{"tabSize":2,"insertSpaces":true}}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":99,"method":"shutdown","params":null}"#,
+        ));
+        stream.extend_from_slice(&frame_str(r#"{"jsonrpc":"2.0","method":"exit"}"#));
+
+        let mut reader = Cursor::new(stream);
+        let mut writer = Vec::new();
+        let code = run_server_loop(&mut reader, &mut writer, LspConfig::default()).unwrap();
+        assert_eq!(code, 0);
+
+        let frames = collect_output_frames(&writer);
+        // [0] init, [1] diag fmt2m, [2] fmt fmt2m, [3] diag fix2m, [4] codeAction fix2m,
+        // [5] diag after, [6] fmt after, [7] diag after_fix, [8] codeAction after_fix,
+        // [9] diag over, [10] fmt over, [11] shutdown
+        assert_eq!(frames.len(), 12);
+        assert!(frames[1].contains(r#""diagnostics":[]"#));
+        assert_eq!(frames[2], r#"{"jsonrpc":"2.0","id":10,"result":[]}"#);
+        assert!(frames[3].contains("Trailing comma"));
+        assert_eq!(frames[4], r#"{"jsonrpc":"2.0","id":11,"result":[]}"#);
+        assert!(frames[5].contains(r#""diagnostics":[]"#));
+        assert_eq!(
+            frames[6],
+            r#"{"jsonrpc":"2.0","id":12,"result":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":7}},"newText":"{\n  \"a\": 1\n}\n"}]}"#
+        );
+        assert!(frames[7].contains("Trailing comma"));
+        assert_eq!(
+            frames[8],
+            r#"{"jsonrpc":"2.0","id":13,"result":[{"title":"Fix JSON syntax issues (tvek)","kind":"quickfix","isPreferred":true,"edit":{"changes":{"file:///after_fix.json":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":8}},"newText":"{\n  \"b\": 2\n}\n"}]}}}]}"#
+        );
+        assert!(frames[9].contains("exceeds"));
+        assert_eq!(frames[10], r#"{"jsonrpc":"2.0","id":14,"result":[]}"#);
+    }
+
+    // C. Lower 64 KiB clamp: `maxSize: 10000` (4x = 40,000 < 65,536) must still allow a ~50 KiB
+    //    expansion while rejecting a ~75 KiB (> 64 KiB) expansion.
+    {
+        let fits_64k = nested_array_bomb(160, 1, false); // ~50.6 KiB formatted (indent=2)
+        let over_64k = nested_array_bomb(200, 1, false); // ~79.2 KiB formatted (indent=2)
+        let fits_out = format_json(fits_64k.as_bytes(), &FormatOptions::default()).unwrap();
+        let over_out = format_json(over_64k.as_bytes(), &FormatOptions::default()).unwrap();
+        assert!(fits_out.len() > 40_000 && fits_out.len() <= 64 * kib);
+        assert!(over_out.len() > 64 * kib);
+        let fits_escaped = json_escape_str(std::str::from_utf8(&fits_out).unwrap());
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"initializationOptions":{"maxSize":10000}}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///fits64k.json","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+            json_escape_str(&fits_64k)
+        )));
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":10,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///fits64k.json"},"options":{"tabSize":2,"insertSpaces":true}}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///over64k.json","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+            json_escape_str(&over_64k)
+        )));
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":11,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///over64k.json"},"options":{"tabSize":2,"insertSpaces":true}}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":99,"method":"shutdown","params":null}"#,
+        ));
+        stream.extend_from_slice(&frame_str(r#"{"jsonrpc":"2.0","method":"exit"}"#));
+
+        let mut reader = Cursor::new(stream);
+        let mut writer = Vec::new();
+        let code = run_server_loop(&mut reader, &mut writer, LspConfig::default()).unwrap();
+        assert_eq!(code, 0);
+
+        let frames = collect_output_frames(&writer);
+        assert_eq!(frames.len(), 6);
+        let expected_fits = format!(
+            r#"{{"jsonrpc":"2.0","id":10,"result":[{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":{}}}}},"newText":"{}"}}]}}"#,
+            fits_64k.len(),
+            fits_escaped
+        );
+        assert_eq!(frames[2], expected_fits);
+        assert_eq!(frames[4], r#"{"jsonrpc":"2.0","id":11,"result":[]}"#);
+    }
+}
+
+#[test]
+fn adversarial_f_1e57b4a8_pretty_expansion_2_to_4_mib_and_minify_and_3mib_cap() {
+    let mib = 1024 * 1024;
+    // Build ~2.01 MiB minified JSON objects that pretty-print to ~3.46 MiB (> 1.25x input, <= 4 MiB)
+    // so `prepare_pooled_fmt_buf` enters the (2 MiB, 4 MiB] pre-warm path across repeated turns.
+    let num_entries = 117_000usize;
+    let mut minified = String::with_capacity(num_entries * 18 + 2);
+    minified.push('{');
+    for i in 0..num_entries {
+        if i > 0 {
+            minified.push(',');
+        }
+        minified.push_str(&format!(r#""k{:06}":{{"x":1}}"#, i));
+    }
+    let mut minified_fix = minified.clone();
+    minified.push('}');
+    minified_fix.push_str(",}");
+
+    assert!(
+        minified.len() >= 19 * mib / 10 && minified.len() <= 21 * mib / 10,
+        "expected ~2.0 MiB minified input, got {} bytes",
+        minified.len()
+    );
+    let est = minified.len() + minified.len() / 4 + 16;
+    assert!(
+        est > 2 * mib && est <= 4 * mib,
+        "expected est in (2 MiB, 4 MiB], got {} bytes",
+        est
+    );
+
+    let expected_pretty =
+        String::from_utf8(format_json(minified.as_bytes(), &FormatOptions::default()).unwrap())
+            .unwrap();
+    assert!(
+        expected_pretty.len() > (minified.len() * 125) / 100
+            && expected_pretty.len() >= 32 * mib / 10
+            && expected_pretty.len() <= 36 * mib / 10,
+        "expected ~3.2-3.6 MiB (>1.25x) pretty output, got {} bytes (input {})",
+        expected_pretty.len(),
+        minified.len()
+    );
+    assert!(expected_pretty.len() <= 4 * mib);
+    let expected_pretty_escaped = json_escape_str(&expected_pretty);
+
+    // A. Default max_out (256 MiB -> fmt_buf pre-warms to 4 MiB): repeated formatting & codeAction turns
+    {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///expand.json","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+            json_escape_str(&minified)
+        )));
+        for req_id in [10, 11, 12] {
+            stream.extend_from_slice(&frame_str(&format!(
+                r#"{{"jsonrpc":"2.0","id":{req_id},"method":"textDocument/formatting","params":{{"textDocument":{{"uri":"file:///expand.json"}},"options":{{"tabSize":2,"insertSpaces":true}}}}}}"#
+            )));
+        }
+        stream.extend_from_slice(&frame_str(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///expand_fix.json","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+            json_escape_str(&minified_fix)
+        )));
+        for req_id in [20, 21, 22] {
+            stream.extend_from_slice(&frame_str(&format!(
+                r#"{{"jsonrpc":"2.0","id":{req_id},"method":"textDocument/codeAction","params":{{"textDocument":{{"uri":"file:///expand_fix.json"}},"range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":0}}}},"context":{{"diagnostics":[]}}}}}}"#
+            )));
+        }
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":99,"method":"shutdown","params":null}"#,
+        ));
+        stream.extend_from_slice(&frame_str(r#"{"jsonrpc":"2.0","method":"exit"}"#));
+
+        let mut reader = Cursor::new(stream);
+        let mut writer = Vec::new();
+        let code = run_server_loop(&mut reader, &mut writer, LspConfig::default()).unwrap();
+        assert_eq!(code, 0);
+
+        let frames = collect_output_frames(&writer);
+        // [0] init, [1] diag expand, [2..5] fmt 10..12, [5] diag expand_fix, [6..9] codeAction 20..22, [9] shutdown
+        assert_eq!(frames.len(), 10);
+        assert!(frames[1].contains(r#""diagnostics":[]"#));
+        for (idx, req_id) in [(2usize, 10usize), (3, 11), (4, 12)] {
+            let expected = format!(
+                r#"{{"jsonrpc":"2.0","id":{req_id},"result":[{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":{}}}}},"newText":"{expected_pretty_escaped}"}}]}}"#,
+                minified.len()
+            );
+            assert_eq!(
+                frames[idx], expected,
+                "formatting mismatch on req_id {req_id}"
+            );
+        }
+        assert!(frames[5].contains("Trailing comma"));
+        for (idx, req_id) in [(6usize, 20usize), (7, 21), (8, 22)] {
+            let expected = format!(
+                r#"{{"jsonrpc":"2.0","id":{req_id},"result":[{{"title":"Fix JSON syntax issues (tvek)","kind":"quickfix","isPreferred":true,"edit":{{"changes":{{"file:///expand_fix.json":[{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":{}}}}},"newText":"{expected_pretty_escaped}"}}]}}}}}}]}}"#,
+                minified_fix.len()
+            );
+            assert_eq!(
+                frames[idx], expected,
+                "codeAction mismatch on req_id {req_id}"
+            );
+        }
+    }
+
+    // B. Constrained `maxSize: 786432` (768 KiB -> `max_out = 3 MiB`): reject ~3.34 MiB expansion
+    //    and accept ~2.55 MiB expansion cleanly across repeated turns.
+    {
+        let over_3m = nested_array_bomb(200, 42, false); // ~16.8 KiB -> ~3.34 MiB (> 3 MiB)
+        let over_3m_fix = nested_array_bomb(200, 42, true);
+        let fits_3m = nested_array_bomb(200, 32, false); // ~12.8 KiB -> ~2.55 MiB (<= 3 MiB)
+        let over_3m_out = format_json(over_3m.as_bytes(), &FormatOptions::default()).unwrap();
+        let fits_3m_out = format_json(fits_3m.as_bytes(), &FormatOptions::default()).unwrap();
+        assert!(over_3m_out.len() > 3 * mib);
+        assert!(fits_3m_out.len() > 2 * mib && fits_3m_out.len() <= 3 * mib);
+        let fits_3m_escaped = json_escape_str(std::str::from_utf8(&fits_3m_out).unwrap());
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"initializationOptions":{"maxSize":786432}}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///over3m.json","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+            json_escape_str(&over_3m)
+        )));
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":10,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///over3m.json"},"options":{"tabSize":2,"insertSpaces":true}}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///over3m_fix.json","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+            json_escape_str(&over_3m_fix)
+        )));
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":11,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///over3m_fix.json"},"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"context":{"diagnostics":[]}}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///fits3m.json","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+            json_escape_str(&fits_3m)
+        )));
+        for req_id in [12, 13] {
+            stream.extend_from_slice(&frame_str(&format!(
+                r#"{{"jsonrpc":"2.0","id":{req_id},"method":"textDocument/formatting","params":{{"textDocument":{{"uri":"file:///fits3m.json"}},"options":{{"tabSize":2,"insertSpaces":true}}}}}}"#
+            )));
+        }
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":99,"method":"shutdown","params":null}"#,
+        ));
+        stream.extend_from_slice(&frame_str(r#"{"jsonrpc":"2.0","method":"exit"}"#));
+
+        let mut reader = Cursor::new(stream);
+        let mut writer = Vec::new();
+        let code = run_server_loop(&mut reader, &mut writer, LspConfig::default()).unwrap();
+        assert_eq!(code, 0);
+
+        let frames = collect_output_frames(&writer);
+        // [0] init, [1] diag over3m, [2] fmt over3m, [3] diag over3m_fix, [4] codeAction over3m_fix,
+        // [5] diag fits3m, [6] fmt 12, [7] fmt 13, [8] shutdown
+        assert_eq!(frames.len(), 9);
+        assert_eq!(frames[2], r#"{"jsonrpc":"2.0","id":10,"result":[]}"#);
+        assert_eq!(frames[4], r#"{"jsonrpc":"2.0","id":11,"result":[]}"#);
+        for (idx, req_id) in [(6usize, 12usize), (7, 13)] {
+            let expected = format!(
+                r#"{{"jsonrpc":"2.0","id":{req_id},"result":[{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":{}}}}},"newText":"{fits_3m_escaped}"}}]}}"#,
+                fits_3m.len()
+            );
+            assert_eq!(frames[idx], expected);
+        }
+    }
+
+    // C. `minify: true` mode on the ~2.01 MiB / ~3.46 MiB docs exercises the early-return path
+    //    in `prepare_pooled_fmt_buf` across repeated `formatting` and `codeAction` turns.
+    {
+        let pretty_lines = expected_pretty.bytes().filter(|&b| b == b'\n').count();
+        let expected_minified = String::from_utf8(
+            format_json(
+                minified.as_bytes(),
+                &FormatOptions {
+                    minify: true,
+                    ..FormatOptions::default()
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let expected_minified_escaped = json_escape_str(&expected_minified);
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"initializationOptions":{"minify":true}}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///pretty.json","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+            expected_pretty_escaped
+        )));
+        for req_id in [10, 11] {
+            stream.extend_from_slice(&frame_str(&format!(
+                r#"{{"jsonrpc":"2.0","id":{req_id},"method":"textDocument/formatting","params":{{"textDocument":{{"uri":"file:///pretty.json"}},"options":{{"tabSize":2,"insertSpaces":true}}}}}}"#
+            )));
+        }
+        stream.extend_from_slice(&frame_str(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///min_fix.json","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+            json_escape_str(&minified_fix)
+        )));
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":12,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///min_fix.json"},"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"context":{"diagnostics":[]}}}"#,
+        ));
+        stream.extend_from_slice(&frame_str(
+            r#"{"jsonrpc":"2.0","id":99,"method":"shutdown","params":null}"#,
+        ));
+        stream.extend_from_slice(&frame_str(r#"{"jsonrpc":"2.0","method":"exit"}"#));
+
+        let mut reader = Cursor::new(stream);
+        let mut writer = Vec::new();
+        let code = run_server_loop(&mut reader, &mut writer, LspConfig::default()).unwrap();
+        assert_eq!(code, 0);
+
+        let frames = collect_output_frames(&writer);
+        // [0] init, [1] diag pretty, [2] fmt 10, [3] fmt 11, [4] diag min_fix, [5] codeAction 12, [6] shutdown
+        assert_eq!(frames.len(), 7);
+        for (idx, req_id) in [(2usize, 10usize), (3, 11)] {
+            let expected = format!(
+                r#"{{"jsonrpc":"2.0","id":{req_id},"result":[{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":{pretty_lines},"character":0}}}},"newText":"{expected_minified_escaped}"}}]}}"#
+            );
+            assert_eq!(frames[idx], expected);
+        }
+        let expected_fix = format!(
+            r#"{{"jsonrpc":"2.0","id":12,"result":[{{"title":"Fix JSON syntax issues (tvek)","kind":"quickfix","isPreferred":true,"edit":{{"changes":{{"file:///min_fix.json":[{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":{}}}}},"newText":"{expected_minified_escaped}"}}]}}}}}}]}}"#,
+            minified_fix.len()
+        );
+        assert_eq!(frames[5], expected_fix);
+    }
+}
+
+#[test]
+fn adversarial_third_party_notices_packaging_contract() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let notices_path = root.join("THIRD-PARTY-NOTICES.txt");
+    assert!(
+        notices_path.is_file(),
+        "THIRD-PARTY-NOTICES.txt missing at CARGO_MANIFEST_DIR"
+    );
+    let notices = std::fs::read_to_string(&notices_path).unwrap();
+    assert!(
+        !notices.trim().is_empty(),
+        "THIRD-PARTY-NOTICES.txt must be non-empty"
+    );
+
+    let cargo_toml = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let package_section = toml_section(&cargo_toml, "[package]");
+    let include_start = package_section
+        .find("include")
+        .expect("Cargo.toml [package] missing include list");
+    let include_tail = &package_section[include_start..];
+    let array_open = include_tail
+        .find('[')
+        .expect("Cargo.toml [package].include must be an array");
+    let array_close = include_tail[array_open..]
+        .find(']')
+        .expect("Cargo.toml [package].include array must terminate");
+    let cargo_include_array = &include_tail[array_open..=array_open + array_close];
+    assert!(
+        cargo_include_array.contains(r#""/THIRD-PARTY-NOTICES.txt""#),
+        "Cargo.toml [package].include missing \"/THIRD-PARTY-NOTICES.txt\": {cargo_include_array}"
+    );
+
+    let pyproject_toml = std::fs::read_to_string(root.join("pyproject.toml")).unwrap();
+    let build_system_section = toml_section(&pyproject_toml, "[build-system]");
+    let requires_line = build_system_section
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("requires") && l.contains('='))
+        .expect("pyproject.toml [build-system] missing requires entry");
+    assert!(
+        requires_line.contains(r#""maturin>=1.9.3,<2.0""#),
+        "pyproject.toml [build-system].requires must pin \"maturin>=1.9.3,<2.0\": {requires_line}"
+    );
+
+    let project_section = toml_section(&pyproject_toml, "[project]");
+    assert!(
+        project_section
+            .lines()
+            .any(|l| l.trim() == r#"license = "MIT OR Apache-2.0""#),
+        "pyproject.toml [project] must declare PEP 639 SPDX license = \"MIT OR Apache-2.0\""
+    );
+    let license_files_line = project_section
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("license-files") && l.contains('='))
+        .expect("pyproject.toml [project] missing license-files entry");
+    let lf_open = license_files_line
+        .find('[')
+        .expect("license-files must be an array");
+    let lf_close = license_files_line[lf_open..]
+        .find(']')
+        .expect("license-files array must terminate");
+    let lf_array = &license_files_line[lf_open..=lf_open + lf_close];
+    for required in [
+        r#""LICENSE-APACHE""#,
+        r#""LICENSE-MIT""#,
+        r#""THIRD-PARTY-NOTICES.txt""#,
+    ] {
+        assert!(
+            lf_array.contains(required),
+            "pyproject.toml [project].license-files missing {required}: {lf_array}"
+        );
+    }
+    assert!(
+        !pyproject_toml.contains("License ::"),
+        "pyproject.toml must not retain deprecated `License ::` classifiers alongside PEP 639 license"
+    );
+
+    let maturin_section = toml_section(&pyproject_toml, "[tool.maturin]");
+    assert!(
+        !maturin_section
+            .lines()
+            .map(str::trim)
+            .any(|l| l.starts_with("include") && l.contains('='))
+            && !maturin_section.contains("THIRD-PARTY-NOTICES.txt"),
+        "pyproject.toml [tool.maturin] must not pack THIRD-PARTY-NOTICES.txt at wheel root: {maturin_section}"
+    );
+
+    let release_yml =
+        std::fs::read_to_string(root.join(".github").join("workflows").join("release.yml"))
+            .unwrap();
+    let has_unix_stage = release_yml.lines().map(str::trim).any(|l| {
+        l.starts_with("cp ")
+            && l.contains(r#""$STAGE_DIR/""#)
+            && [
+                "README.md",
+                "LICENSE-MIT",
+                "LICENSE-APACHE",
+                "THIRD-PARTY-NOTICES.txt",
+            ]
+            .iter()
+            .all(|f| l.contains(f))
+    });
+    assert!(
+        has_unix_stage,
+        ".github/workflows/release.yml Unix .tar.gz staging `cp` must include README.md, LICENSE-MIT, LICENSE-APACHE, and THIRD-PARTY-NOTICES.txt"
+    );
+    let has_win_stage = release_yml.lines().map(str::trim).any(|l| {
+        l.starts_with("Copy-Item ")
+            && l.contains(r#""$stageDir/""#)
+            && [
+                "README.md",
+                "LICENSE-MIT",
+                "LICENSE-APACHE",
+                "THIRD-PARTY-NOTICES.txt",
+            ]
+            .iter()
+            .all(|f| l.contains(f))
+    });
+    assert!(
+        has_win_stage,
+        ".github/workflows/release.yml Windows .zip staging `Copy-Item` must include README.md, LICENSE-MIT, LICENSE-APACHE, and THIRD-PARTY-NOTICES.txt"
+    );
+}
+
+fn assert_pinned_maturin_action_steps(workflow_name: &str, yml: &str, expected_count: usize) {
+    let lines: Vec<&str> = yml.lines().collect();
+    let mut found = 0usize;
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("uses:") || !trimmed.contains("PyO3/maturin-action@") {
+            continue;
+        }
+        found += 1;
+        let uses_indent = line.len() - line.trim_start().len();
+        let mut with_indent: Option<usize> = None;
+        let mut maturin_version: Option<&str> = None;
+
+        for next in &lines[i + 1..] {
+            let next_trimmed = next.trim();
+            if next_trimmed.is_empty() || next_trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = next.len() - next.trim_start().len();
+            if indent < uses_indent || (indent == uses_indent && next_trimmed.starts_with("- ")) {
+                break;
+            }
+            if indent == uses_indent && next_trimmed == "with:" {
+                with_indent = Some(indent);
+                continue;
+            }
+            if indent == uses_indent {
+                with_indent = None;
+                continue;
+            }
+            if with_indent.is_some_and(|wi| indent > wi) {
+                if let Some(val) = next_trimmed.strip_prefix("maturin-version:") {
+                    assert!(
+                        maturin_version.is_none(),
+                        "{workflow_name}: duplicate maturin-version in PyO3/maturin-action step at line {}",
+                        i + 1
+                    );
+                    maturin_version = Some(val.trim().trim_matches(|c| c == '"' || c == '\''));
+                }
+            }
+        }
+
+        let ver = maturin_version.unwrap_or_else(|| {
+            panic!(
+                "{workflow_name}: PyO3/maturin-action step at line {} missing maturin-version pin",
+                i + 1
+            )
+        });
+        assert_ne!(
+            ver, "latest",
+            "{workflow_name}: maturin-version must not float to latest"
+        );
+        assert!(
+            !ver.contains("${{"),
+            "{workflow_name}: maturin-version must be static, got {ver}"
+        );
+        let core = ver
+            .strip_prefix("v1.")
+            .unwrap_or_else(|| panic!("{workflow_name}: expected v1.<minor>.<patch>, got {ver}"));
+        let parts: Vec<&str> = core.split('.').collect();
+        assert_eq!(
+            parts.len(),
+            2,
+            "{workflow_name}: expected v1.<minor>.<patch>, got {ver}"
+        );
+        let valid_num = |s: &str| {
+            !s.is_empty()
+                && s.bytes().all(|b| b.is_ascii_digit())
+                && (s.len() == 1 || !s.starts_with('0'))
+        };
+        assert!(
+            valid_num(parts[0]) && valid_num(parts[1]),
+            "{workflow_name}: non-canonical maturin-version {ver}"
+        );
+        let minor: u32 = parts[0].parse().unwrap();
+        let patch: u32 = parts[1].parse().unwrap();
+        assert!(
+            (minor, patch) >= (9, 3),
+            "{workflow_name}: maturin-version {ver} must be >= v1.9.3 for PEP 639 support"
+        );
+    }
+    assert_eq!(
+        found, expected_count,
+        "{workflow_name}: expected {expected_count} PyO3/maturin-action steps, found {found}"
+    );
+}
+
+#[test]
+fn adversarial_ci_and_release_workflow_hardening_contract() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workflows = root.join(".github").join("workflows");
+    let ci_yml = std::fs::read_to_string(workflows.join("ci.yml")).unwrap();
+    let release_yml = std::fs::read_to_string(workflows.join("release.yml")).unwrap();
+
+    assert_pinned_maturin_action_steps("ci.yml", &ci_yml, 1);
+    assert_pinned_maturin_action_steps("release.yml", &release_yml, 2);
+
+    // Verify `publish-github-release` declares a static `environment:` block
+    let lines: Vec<&str> = release_yml.lines().collect();
+    let job_idx = lines
+        .iter()
+        .position(|l| l.trim_end() == "  publish-github-release:")
+        .expect("release.yml missing publish-github-release job");
+    let mut env_name: Option<&str> = None;
+    let mut env_url: Option<&str> = None;
+    let mut in_env = false;
+    for line in &lines[job_idx + 1..] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent <= 2 {
+            break;
+        }
+        if indent == 4 {
+            in_env = trimmed == "environment:";
+            continue;
+        }
+        if in_env && indent == 6 {
+            if let Some(v) = trimmed.strip_prefix("name:") {
+                env_name = Some(v.trim().trim_matches(|c| c == '"' || c == '\''));
+            } else if let Some(v) = trimmed.strip_prefix("url:") {
+                env_url = Some(v.trim().trim_matches(|c| c == '"' || c == '\''));
+            }
+        }
+    }
+    assert_eq!(
+        env_name,
+        Some("github-release"),
+        "publish-github-release must declare environment.name: github-release"
+    );
+    let url = env_url.expect("publish-github-release must declare static environment.url");
+    assert!(
+        url.starts_with("https://") && !url.contains("${{"),
+        "publish-github-release environment.url must be a static https URL, got {url}"
     );
 }

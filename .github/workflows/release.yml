@@ -122,7 +122,7 @@ jobs:
           STAGE_DIR="tvek-${TARGET}"
           mkdir -p "$STAGE_DIR" dist
           cp "target/${TARGET}/release/tvek" "$STAGE_DIR/"
-          cp README.md LICENSE-MIT LICENSE-APACHE "$STAGE_DIR/"
+          cp README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.txt "$STAGE_DIR/"
           tar -czf "dist/${STAGE_DIR}.tar.gz" "$STAGE_DIR"
           cd dist
           shasum -a 256 "${STAGE_DIR}.tar.gz" > "${STAGE_DIR}.tar.gz.sha256"
@@ -136,7 +136,7 @@ jobs:
           $stageDir = "tvek-$env:TARGET"
           New-Item -ItemType Directory -Force -Path $stageDir, dist | Out-Null
           Copy-Item "target/$env:TARGET/release/tvek.exe" "$stageDir/"
-          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE "$stageDir/"
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE, THIRD-PARTY-NOTICES.txt "$stageDir/"
           Compress-Archive -Path "$stageDir" -DestinationPath "dist/$stageDir.zip"
           $hash = (Get-FileHash -Algorithm SHA256 "dist/$stageDir.zip").Hash.ToLower()
           "$hash  $stageDir.zip" | Out-File -Encoding ascii -NoNewline "dist/$stageDir.zip.sha256"
@@ -158,6 +158,9 @@ jobs:
       - build-binaries
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    environment:
+      name: github-release
+      url: https://github.com/Xpt0xZv/tvek/releases
     permissions:
       contents: write
       id-token: write
@@ -252,6 +255,7 @@ jobs:
       - name: Build wheel via Maturin
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
+          maturin-version: v1.17.1
           target: ${{ matrix.target }}
           args: --release --out dist --locked
           manylinux: ${{ matrix.manylinux }}
@@ -280,6 +284,7 @@ jobs:
       - name: Build sdist via Maturin
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
+          maturin-version: v1.17.1
           command: sdist
           args: --out dist
 

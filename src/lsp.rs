@@ -254,6 +254,19 @@ fn prepare_pooled_resp_buf(resp_buf: &mut Vec<u8>, needed: usize) {
     resp_buf.reserve(needed);
 }
 
+#[inline]
+fn prepare_pooled_fmt_buf(buf: &mut Vec<u8>, len: usize, minify: bool, max_out: usize) {
+    buf.clear();
+    if minify {
+        return;
+    }
+    let est = len.saturating_add(len / 4).saturating_add(16).min(max_out);
+    let cap = MAX_RETAINED_SCRATCH_CAPACITY.min(max_out);
+    if est > MAX_RETAINED_SCRATCH_CAPACITY / 2 && est <= cap && buf.capacity() < cap {
+        buf.reserve_exact(cap);
+    }
+}
+
 /// Core LSP message loop parameterized over `BufRead` and `Write` for deterministic unit testing.
 pub fn run_server_loop<R: BufRead, W: Write>(
     reader: &mut R,
@@ -505,6 +518,12 @@ fn process_lsp_turn<W: Write>(
             };
 
             let max_out = compute_lsp_max_output_bytes(config.max_input_bytes);
+            prepare_pooled_fmt_buf(
+                &mut scratch.fmt_buf,
+                doc_text.len(),
+                fmt_opts.minify,
+                max_out,
+            );
             match format_json_into_buf(
                 doc_text.as_bytes(),
                 &fmt_opts,
@@ -588,6 +607,12 @@ fn process_lsp_turn<W: Write>(
                 fix: true,
             };
 
+            prepare_pooled_fmt_buf(
+                &mut scratch.fmt_buf,
+                doc.text.len(),
+                fix_opts.minify,
+                max_out,
+            );
             match format_json_into_buf(
                 doc.text.as_bytes(),
                 &fix_opts,
@@ -892,7 +917,9 @@ fn compute_lsp_max_output_bytes(max_input_bytes: usize) -> usize {
     if max_input_bytes == DEFAULT_MAX_INPUT_BYTES {
         DEFAULT_MAX_OUTPUT_BYTES
     } else {
-        max_input_bytes.saturating_mul(4).max(64 * 1024)
+        max_input_bytes
+            .saturating_mul(4)
+            .clamp(64 * 1024, DEFAULT_MAX_OUTPUT_BYTES)
     }
 }
 
@@ -3580,5 +3607,265 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn compute_lsp_max_output_bytes_clamps_to_bounds() {
+        const MIN_OUT: usize = 64 * 1024;
+        const CASES: &[(usize, usize)] = &[
+            (0, MIN_OUT),
+            (1024, MIN_OUT),
+            (10 * 1024 * 1024, 40 * 1024 * 1024),
+            (64 * 1024 * 1024, DEFAULT_MAX_OUTPUT_BYTES),
+            (64 * 1024 * 1024 + 1, DEFAULT_MAX_OUTPUT_BYTES),
+            (104_857_599, DEFAULT_MAX_OUTPUT_BYTES),
+            (DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_OUTPUT_BYTES),
+            (usize::MAX, DEFAULT_MAX_OUTPUT_BYTES),
+        ];
+
+        let mut prev = 0usize;
+        for &(input_cap, expected) in CASES {
+            let actual = compute_lsp_max_output_bytes(input_cap);
+            assert_eq!(actual, expected, "input_cap={}", input_cap);
+            assert!(actual >= MIN_OUT, "input_cap={} below 64 KiB", input_cap);
+            assert!(
+                actual <= DEFAULT_MAX_OUTPUT_BYTES,
+                "input_cap={} exceeded 256 MiB",
+                input_cap
+            );
+            assert!(actual >= prev, "input_cap={} broke monotonicity", input_cap);
+            prev = actual;
+        }
+    }
+
+    #[test]
+    fn prepare_pooled_fmt_buf_prewarms_and_retains_without_thrash() {
+        // Direct unit checks for `prepare_pooled_fmt_buf` bounds, minify bypass, and `max_out < 4 MiB`.
+        let len_in_window = 2_000_000usize; // est = 2_500_016 in (2 MiB, 4 MiB]
+        for init_cap in [
+            0usize,
+            SCRATCH_SHRINK_TARGET_CAPACITY,
+            1_500_000,
+            MAX_RETAINED_SCRATCH_CAPACITY / 2,
+            2_600_000,
+        ] {
+            let mut buf = Vec::with_capacity(init_cap);
+            prepare_pooled_fmt_buf(&mut buf, len_in_window, false, DEFAULT_MAX_OUTPUT_BYTES);
+            assert_eq!(
+                buf.capacity(),
+                MAX_RETAINED_SCRATCH_CAPACITY,
+                "init_cap={} must reserve exact 4 MiB pool ceiling",
+                init_cap
+            );
+        }
+
+        // Already at 4 MiB stays untouched.
+        let mut warm = Vec::with_capacity(MAX_RETAINED_SCRATCH_CAPACITY);
+        prepare_pooled_fmt_buf(&mut warm, len_in_window, false, DEFAULT_MAX_OUTPUT_BYTES);
+        assert_eq!(warm.capacity(), MAX_RETAINED_SCRATCH_CAPACITY);
+
+        // Respects `max_out < 4 MiB` (both inside and below the 2 MiB threshold).
+        let mut capped = Vec::new();
+        let sub_pool_max = 3_000_000usize;
+        prepare_pooled_fmt_buf(&mut capped, len_in_window, false, sub_pool_max);
+        assert_eq!(capped.capacity(), sub_pool_max);
+
+        let mut capped_est = Vec::new();
+        prepare_pooled_fmt_buf(&mut capped_est, 2_500_000, false, sub_pool_max);
+        assert_eq!(capped_est.capacity(), sub_pool_max);
+
+        let mut below_window = Vec::new();
+        prepare_pooled_fmt_buf(&mut below_window, len_in_window, false, 2_000_000);
+        assert_eq!(below_window.capacity(), 0);
+
+        // Skips pre-warming when `minify == true` or `est <= 2 MiB`.
+        let mut minified = Vec::new();
+        prepare_pooled_fmt_buf(&mut minified, len_in_window, true, DEFAULT_MAX_OUTPUT_BYTES);
+        assert_eq!(minified.capacity(), 0);
+
+        let mut small = Vec::new();
+        prepare_pooled_fmt_buf(&mut small, 1_000_000, false, DEFAULT_MAX_OUTPUT_BYTES);
+        assert_eq!(small.capacity(), 0);
+
+        // Build ~1.9 MiB minified JSON that expands to ~3.2 MiB when structurally pretty-printed (indent=2).
+        let entry = r#""k00000":{"a":1,"b":2},"#;
+        let repeats = 82_000usize;
+        let mut valid_json = String::with_capacity(repeats * entry.len() + 64);
+        valid_json.push('{');
+        for i in 0..repeats {
+            let mut key_buf = [0u8; 6];
+            let mut n = i;
+            for digit in key_buf.iter_mut().rev() {
+                *digit = b'0' + (n % 10) as u8;
+                n /= 10;
+            }
+            if i > 0 {
+                valid_json.push(',');
+            }
+            valid_json.push('"');
+            valid_json.push('k');
+            valid_json.push_str(std::str::from_utf8(&key_buf).unwrap());
+            valid_json.push_str(r#"":{"a":1,"b":2}"#);
+        }
+        valid_json.push('}');
+        let valid_est = valid_json
+            .len()
+            .saturating_add(valid_json.len() / 4)
+            .saturating_add(16);
+        assert!(
+            valid_est > MAX_RETAINED_SCRATCH_CAPACITY / 2
+                && valid_est <= MAX_RETAINED_SCRATCH_CAPACITY,
+            "valid_est={} must sit in (2 MiB, 4 MiB]",
+            valid_est
+        );
+
+        let mut invalid_json = String::with_capacity(valid_json.len() + 1);
+        invalid_json.push_str(&valid_json[..valid_json.len() - 1]);
+        invalid_json.push_str(",}");
+
+        // Confirm pretty output really exceeds `1.25x` estimate while fitting inside `4 MiB`.
+        let mut pretty_probe = Vec::new();
+        format_json_into_buf(
+            valid_json.as_bytes(),
+            &FormatOptions {
+                minify: false,
+                indent: 2,
+                sort_keys: false,
+                allow_comments: true,
+                line_width: 0,
+                fix: false,
+            },
+            DEFAULT_MAX_OUTPUT_BYTES,
+            &mut pretty_probe,
+        )
+        .unwrap();
+        assert!(
+            pretty_probe.len() > valid_est && pretty_probe.len() <= MAX_RETAINED_SCRATCH_CAPACITY,
+            "pretty len={} must be in (est={}, 4 MiB]",
+            pretty_probe.len(),
+            valid_est
+        );
+
+        let mut esc_valid = String::with_capacity(valid_json.len() + 500_000);
+        escape_json_string(&valid_json, &mut esc_valid);
+        let mut esc_invalid = String::with_capacity(invalid_json.len() + 500_000);
+        escape_json_string(&invalid_json, &mut esc_invalid);
+
+        let mut state = ServerState::new();
+        let mut scratch = LspScratch::new();
+        let mut writer = Vec::new();
+        let cfg = LspConfig {
+            line_width: 0,
+            ..LspConfig::default()
+        };
+
+        let uri_valid = "file:///fmt_pool.json";
+        let uri_invalid = "file:///fix_pool.json";
+
+        // Turn 1: `didOpen` + `formatting` pre-warms `scratch.fmt_buf` to exact 4 MiB and retains it.
+        let mut stream = String::new();
+        stream.push_str(&frame_msg(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        stream.push_str(&frame_msg(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+            uri_valid, esc_valid
+        )));
+        stream.push_str(&frame_msg(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/formatting","params":{{"textDocument":{{"uri":"{}"}},"options":{{"tabSize":2,"insertSpaces":true}}}}}}"#,
+            uri_valid
+        )));
+        let mut reader = Cursor::new(stream.into_bytes());
+        let _ = run_server_loop_with_state(
+            &mut reader,
+            &mut writer,
+            cfg.clone(),
+            &mut state,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(
+            scratch.fmt_buf.capacity(),
+            MAX_RETAINED_SCRATCH_CAPACITY,
+            "formatting must pre-warm and retain exact 4 MiB fmt_buf capacity"
+        );
+        assert!(String::from_utf8_lossy(&writer).contains(r#""newText""#));
+
+        // Turn 2: subsequent `formatting` keeps exact 4 MiB without shrinking to 256 KiB.
+        writer.clear();
+        let fmt_again = frame_msg(&format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/formatting","params":{{"textDocument":{{"uri":"{}"}},"options":{{"tabSize":2,"insertSpaces":true}}}}}}"#,
+            uri_valid
+        ));
+        let mut reader2 = Cursor::new(fmt_again.into_bytes());
+        let _ = run_server_loop_with_state(
+            &mut reader2,
+            &mut writer,
+            cfg.clone(),
+            &mut state,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(
+            scratch.fmt_buf.capacity(),
+            MAX_RETAINED_SCRATCH_CAPACITY,
+            "repeated formatting must retain exact 4 MiB fmt_buf capacity"
+        );
+        assert!(String::from_utf8_lossy(&writer).contains(r#""newText""#));
+
+        // Turn 3: cold scratch on `textDocument/codeAction` pre-warms and retains exact 4 MiB.
+        let mut fix_scratch = LspScratch::new();
+        writer.clear();
+        let mut fix_stream = String::new();
+        fix_stream.push_str(&frame_msg(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"json","version":1,"text":"{}"}}}}}}"#,
+            uri_invalid, esc_invalid
+        )));
+        fix_stream.push_str(&frame_msg(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/codeAction","params":{{"textDocument":{{"uri":"{}"}},"range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":0}}}},"context":{{"diagnostics":[]}}}}}}"#,
+            uri_invalid
+        )));
+        let mut fix_reader = Cursor::new(fix_stream.into_bytes());
+        let _ = run_server_loop_with_state(
+            &mut fix_reader,
+            &mut writer,
+            cfg,
+            &mut state,
+            &mut fix_scratch,
+        )
+        .unwrap();
+        assert_eq!(
+            fix_scratch.fmt_buf.capacity(),
+            MAX_RETAINED_SCRATCH_CAPACITY,
+            "codeAction must pre-warm and retain exact 4 MiB fmt_buf capacity"
+        );
+        assert!(String::from_utf8_lossy(&writer).contains(r#""newText""#));
+
+        // Turn 4: `minify == true` skips 4 MiB pre-warming during `formatting`.
+        let mut min_scratch = LspScratch::new();
+        writer.clear();
+        let min_cfg = LspConfig {
+            minify: true,
+            line_width: 0,
+            ..LspConfig::default()
+        };
+        let min_fmt = frame_msg(&format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"textDocument/formatting","params":{{"textDocument":{{"uri":"{}"}},"options":{{"tabSize":2,"insertSpaces":true}}}}}}"#,
+            uri_valid
+        ));
+        let mut min_reader = Cursor::new(min_fmt.into_bytes());
+        let _ = run_server_loop_with_state(
+            &mut min_reader,
+            &mut writer,
+            min_cfg,
+            &mut state,
+            &mut min_scratch,
+        )
+        .unwrap();
+        assert!(
+            min_scratch.fmt_buf.capacity() < MAX_RETAINED_SCRATCH_CAPACITY,
+            "minify formatting must skip 4 MiB pre-warming (got {})",
+            min_scratch.fmt_buf.capacity()
+        );
     }
 }

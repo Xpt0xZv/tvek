@@ -1,6 +1,6 @@
 [package]
 name = "tvek"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 rust-version = "1.79"
 description = "Zero-dependency, ultra-fast RFC 8259 JSON linter and formatter"
@@ -16,6 +16,7 @@ include = [
     "/README.md",
     "/LICENSE-APACHE",
     "/LICENSE-MIT",
+    "/THIRD-PARTY-NOTICES.txt",
 ]
 
 [lib]
