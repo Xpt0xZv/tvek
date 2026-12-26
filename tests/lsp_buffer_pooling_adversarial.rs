@@ -1694,3 +1694,141 @@ fn adversarial_third_party_notices_packaging_contract() {
         ".github/workflows/release.yml Windows .zip staging `Copy-Item` must include README.md, LICENSE-MIT, LICENSE-APACHE, and THIRD-PARTY-NOTICES.txt"
     );
 }
+
+fn assert_pinned_maturin_action_steps(workflow_name: &str, yml: &str, expected_count: usize) {
+    let lines: Vec<&str> = yml.lines().collect();
+    let mut found = 0usize;
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("uses:") || !trimmed.contains("PyO3/maturin-action@") {
+            continue;
+        }
+        found += 1;
+        let uses_indent = line.len() - line.trim_start().len();
+        let mut with_indent: Option<usize> = None;
+        let mut maturin_version: Option<&str> = None;
+
+        for next in &lines[i + 1..] {
+            let next_trimmed = next.trim();
+            if next_trimmed.is_empty() || next_trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = next.len() - next.trim_start().len();
+            if indent < uses_indent || (indent == uses_indent && next_trimmed.starts_with("- ")) {
+                break;
+            }
+            if indent == uses_indent && next_trimmed == "with:" {
+                with_indent = Some(indent);
+                continue;
+            }
+            if indent == uses_indent {
+                with_indent = None;
+                continue;
+            }
+            if with_indent.is_some_and(|wi| indent > wi) {
+                if let Some(val) = next_trimmed.strip_prefix("maturin-version:") {
+                    assert!(
+                        maturin_version.is_none(),
+                        "{workflow_name}: duplicate maturin-version in PyO3/maturin-action step at line {}",
+                        i + 1
+                    );
+                    maturin_version = Some(val.trim().trim_matches(|c| c == '"' || c == '\''));
+                }
+            }
+        }
+
+        let ver = maturin_version.unwrap_or_else(|| {
+            panic!(
+                "{workflow_name}: PyO3/maturin-action step at line {} missing maturin-version pin",
+                i + 1
+            )
+        });
+        assert_ne!(
+            ver, "latest",
+            "{workflow_name}: maturin-version must not float to latest"
+        );
+        assert!(
+            !ver.contains("${{"),
+            "{workflow_name}: maturin-version must be static, got {ver}"
+        );
+        let core = ver
+            .strip_prefix("v1.")
+            .unwrap_or_else(|| panic!("{workflow_name}: expected v1.<minor>.<patch>, got {ver}"));
+        let parts: Vec<&str> = core.split('.').collect();
+        assert_eq!(
+            parts.len(),
+            2,
+            "{workflow_name}: expected v1.<minor>.<patch>, got {ver}"
+        );
+        let valid_num = |s: &str| {
+            !s.is_empty()
+                && s.bytes().all(|b| b.is_ascii_digit())
+                && (s.len() == 1 || !s.starts_with('0'))
+        };
+        assert!(
+            valid_num(parts[0]) && valid_num(parts[1]),
+            "{workflow_name}: non-canonical maturin-version {ver}"
+        );
+        let minor: u32 = parts[0].parse().unwrap();
+        assert!(
+            minor >= 9,
+            "{workflow_name}: maturin-version {ver} must be >= v1.9.x for PEP 639 support"
+        );
+    }
+    assert_eq!(
+        found, expected_count,
+        "{workflow_name}: expected {expected_count} PyO3/maturin-action steps, found {found}"
+    );
+}
+
+#[test]
+fn adversarial_ci_and_release_workflow_hardening_contract() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workflows = root.join(".github").join("workflows");
+    let ci_yml = std::fs::read_to_string(workflows.join("ci.yml")).unwrap();
+    let release_yml = std::fs::read_to_string(workflows.join("release.yml")).unwrap();
+
+    assert_pinned_maturin_action_steps("ci.yml", &ci_yml, 1);
+    assert_pinned_maturin_action_steps("release.yml", &release_yml, 2);
+
+    // Verify `publish-github-release` declares a static `environment:` block
+    let lines: Vec<&str> = release_yml.lines().collect();
+    let job_idx = lines
+        .iter()
+        .position(|l| l.trim_end() == "  publish-github-release:")
+        .expect("release.yml missing publish-github-release job");
+    let mut env_name: Option<&str> = None;
+    let mut env_url: Option<&str> = None;
+    let mut in_env = false;
+    for line in &lines[job_idx + 1..] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent <= 2 {
+            break;
+        }
+        if indent == 4 {
+            in_env = trimmed == "environment:";
+            continue;
+        }
+        if in_env && indent == 6 {
+            if let Some(v) = trimmed.strip_prefix("name:") {
+                env_name = Some(v.trim().trim_matches(|c| c == '"' || c == '\''));
+            } else if let Some(v) = trimmed.strip_prefix("url:") {
+                env_url = Some(v.trim().trim_matches(|c| c == '"' || c == '\''));
+            }
+        }
+    }
+    assert_eq!(
+        env_name,
+        Some("github-release"),
+        "publish-github-release must declare environment.name: github-release"
+    );
+    let url = env_url.expect("publish-github-release must declare static environment.url");
+    assert!(
+        url.starts_with("https://") && !url.contains("${{"),
+        "publish-github-release environment.url must be a static https URL, got {url}"
+    );
+}
