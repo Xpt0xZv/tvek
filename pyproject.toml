@@ -31,3 +31,4 @@ Changelog = "https://github.com/Xpt0xZv/tvek/releases"
 bindings = "bin"
 strip = true
 locked = true
+include = [{ path = "THIRD-PARTY-NOTICES.txt", format = ["sdist", "wheel"] }]
