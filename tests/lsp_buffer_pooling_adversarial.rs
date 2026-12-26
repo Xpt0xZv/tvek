@@ -1603,29 +1603,94 @@ fn adversarial_third_party_notices_packaging_contract() {
     );
 
     let pyproject_toml = std::fs::read_to_string(root.join("pyproject.toml")).unwrap();
-    let maturin_section = toml_section(&pyproject_toml, "[tool.maturin]");
-    let maturin_include_line = maturin_section
+    let build_system_section = toml_section(&pyproject_toml, "[build-system]");
+    let requires_line = build_system_section
         .lines()
         .map(str::trim)
-        .find(|l| l.starts_with("include") && l.contains('='))
-        .expect("pyproject.toml [tool.maturin] missing include entry");
+        .find(|l| l.starts_with("requires") && l.contains('='))
+        .expect("pyproject.toml [build-system] missing requires entry");
     assert!(
-        maturin_include_line.contains(r#"path = "THIRD-PARTY-NOTICES.txt""#),
-        "pyproject.toml [tool.maturin].include missing path = \"THIRD-PARTY-NOTICES.txt\": {maturin_include_line}"
+        requires_line.contains(r#""maturin>=1.9,<2.0""#),
+        "pyproject.toml [build-system].requires must pin \"maturin>=1.9,<2.0\": {requires_line}"
     );
-    let fmt_start = maturin_include_line
-        .find("format")
-        .expect("pyproject.toml [tool.maturin].include missing format field");
-    let fmt_tail = &maturin_include_line[fmt_start..];
-    let fmt_open = fmt_tail
-        .find('[')
-        .expect("format field must list target archive formats");
-    let fmt_close = fmt_tail[fmt_open..]
-        .find(']')
-        .expect("format array must terminate");
-    let fmt_array = &fmt_tail[fmt_open..=fmt_open + fmt_close];
+
+    let project_section = toml_section(&pyproject_toml, "[project]");
     assert!(
-        fmt_array.contains(r#""sdist""#) && fmt_array.contains(r#""wheel""#),
-        "pyproject.toml [tool.maturin].include format must include both \"sdist\" and \"wheel\": {fmt_array}"
+        project_section
+            .lines()
+            .any(|l| l.trim() == r#"license = "MIT OR Apache-2.0""#),
+        "pyproject.toml [project] must declare PEP 639 SPDX license = \"MIT OR Apache-2.0\""
+    );
+    let license_files_line = project_section
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("license-files") && l.contains('='))
+        .expect("pyproject.toml [project] missing license-files entry");
+    let lf_open = license_files_line
+        .find('[')
+        .expect("license-files must be an array");
+    let lf_close = license_files_line[lf_open..]
+        .find(']')
+        .expect("license-files array must terminate");
+    let lf_array = &license_files_line[lf_open..=lf_open + lf_close];
+    for required in [
+        r#""LICENSE-APACHE""#,
+        r#""LICENSE-MIT""#,
+        r#""THIRD-PARTY-NOTICES.txt""#,
+    ] {
+        assert!(
+            lf_array.contains(required),
+            "pyproject.toml [project].license-files missing {required}: {lf_array}"
+        );
+    }
+    assert!(
+        !pyproject_toml.contains("License ::"),
+        "pyproject.toml must not retain deprecated `License ::` classifiers alongside PEP 639 license"
+    );
+
+    let maturin_section = toml_section(&pyproject_toml, "[tool.maturin]");
+    assert!(
+        !maturin_section
+            .lines()
+            .map(str::trim)
+            .any(|l| l.starts_with("include") && l.contains('='))
+            && !maturin_section.contains("THIRD-PARTY-NOTICES.txt"),
+        "pyproject.toml [tool.maturin] must not pack THIRD-PARTY-NOTICES.txt at wheel root: {maturin_section}"
+    );
+
+    let release_yml =
+        std::fs::read_to_string(root.join(".github").join("workflows").join("release.yml"))
+            .unwrap();
+    let has_unix_stage = release_yml.lines().map(str::trim).any(|l| {
+        l.starts_with("cp ")
+            && l.contains(r#""$STAGE_DIR/""#)
+            && [
+                "README.md",
+                "LICENSE-MIT",
+                "LICENSE-APACHE",
+                "THIRD-PARTY-NOTICES.txt",
+            ]
+            .iter()
+            .all(|f| l.contains(f))
+    });
+    assert!(
+        has_unix_stage,
+        ".github/workflows/release.yml Unix .tar.gz staging `cp` must include README.md, LICENSE-MIT, LICENSE-APACHE, and THIRD-PARTY-NOTICES.txt"
+    );
+    let has_win_stage = release_yml.lines().map(str::trim).any(|l| {
+        l.starts_with("Copy-Item ")
+            && l.contains(r#""$stageDir/""#)
+            && [
+                "README.md",
+                "LICENSE-MIT",
+                "LICENSE-APACHE",
+                "THIRD-PARTY-NOTICES.txt",
+            ]
+            .iter()
+            .all(|f| l.contains(f))
+    });
+    assert!(
+        has_win_stage,
+        ".github/workflows/release.yml Windows .zip staging `Copy-Item` must include README.md, LICENSE-MIT, LICENSE-APACHE, and THIRD-PARTY-NOTICES.txt"
     );
 }
